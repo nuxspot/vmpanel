@@ -14,9 +14,21 @@ from pydantic import BaseModel, Field
 from . import config
 from .drivers import get_driver
 from .drivers.base import BusyError, DriverError, VMSpec, vm_lock
+from .traffic import TrafficCounter
 
 app = FastAPI(title="VMPanel Agent", docs_url=None, redoc_url=None)
 driver = get_driver()
+traffic = TrafficCounter(driver)
+
+
+@app.on_event("startup")
+def _start_traffic():
+    traffic.start(config.TRAFFIC_INTERVAL)
+
+
+def flush_traffic(uuid):
+    """Guarda el tráfico pendiente antes de apagar/destruir la VM (su tap desaparecerá)."""
+    traffic.sample(uuid)
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -123,7 +135,24 @@ async def reinstall_vm(uuid: str, body: CreateVM):
     valid_uuid(uuid)
     if body.uuid != uuid:
         raise HTTPException(400, "uuid no coincide")
+    await run_in_threadpool(flush_traffic, uuid)
     await run_in_threadpool(_locked, uuid, driver.reinstall, VMSpec(**body.model_dump()))
+    return {"ok": True}
+
+
+class NetSpeedIn(BaseModel):
+    mbps: int = Field(ge=0, le=100000)
+
+
+@app.get("/traffic", dependencies=[Depends(auth)])
+async def traffic_totals():
+    """Totales acumulados (bytes) por VM desde que existe en este nodo."""
+    return traffic.totals()
+
+
+@app.post("/vms/{uuid}/netspeed", dependencies=[Depends(auth)])
+async def net_speed(uuid: str, body: NetSpeedIn):
+    await run_in_threadpool(_run, driver.set_net_speed, valid_uuid(uuid), body.mbps)
     return {"ok": True}
 
 
@@ -157,7 +186,8 @@ async def snapshot_create(uuid: str, body: SnapshotIn):
 
 @app.post("/vms/{uuid}/snapshots/{name}/revert", dependencies=[Depends(auth)])
 async def snapshot_revert(uuid: str, name: str):
-    await run_in_threadpool(_locked, valid_uuid(uuid), driver.snapshot_revert, uuid, name)
+    await run_in_threadpool(flush_traffic, valid_uuid(uuid))
+    await run_in_threadpool(_locked, uuid, driver.snapshot_revert, uuid, name)
     return {"ok": True}
 
 
@@ -174,7 +204,10 @@ async def backup_create(uuid: str, backup_id: int):
 
 @app.post("/vms/{uuid}/backups/{backup_id}/restore", dependencies=[Depends(auth)])
 async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
-    return {"job_id": start_job(valid_uuid(uuid), driver.backup_restore, uuid, backup_id, body.disk_gb)}
+    def restore():
+        flush_traffic(uuid)
+        return driver.backup_restore(uuid, backup_id, body.disk_gb)
+    return {"job_id": start_job(valid_uuid(uuid), restore)}
 
 
 @app.delete("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
@@ -188,6 +221,8 @@ async def vm_action(uuid: str, action: str):
     valid_uuid(uuid)
     if action not in ("start", "stop", "shutdown", "reboot"):
         raise HTTPException(400, "acción inválida")
+    if action == "stop":
+        await run_in_threadpool(flush_traffic, uuid)
     await run_in_threadpool(_run, driver.action, uuid, action)
     return {"ok": True}
 
@@ -196,6 +231,7 @@ async def vm_action(uuid: str, action: str):
 async def delete_vm(uuid: str):
     valid_uuid(uuid)
     await run_in_threadpool(_locked, uuid, driver.delete, uuid)
+    traffic.forget(uuid)
     return {"ok": True}
 
 

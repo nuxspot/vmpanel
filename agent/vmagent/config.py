@@ -7,5 +7,7 @@ STORAGE_DIR = os.environ.get("VMAGENT_STORAGE_DIR", "/var/lib/vmpanel/disks")
 TEMPLATE_DIR = os.environ.get("VMAGENT_TEMPLATE_DIR", "/var/lib/vmpanel/templates")
 # backups: puedes montar aquí un NFS o un disco externo
 BACKUP_DIR = os.environ.get("VMAGENT_BACKUP_DIR", "/var/lib/vmpanel/backups")
+TRAFFIC_FILE = os.environ.get("VMAGENT_TRAFFIC_FILE", "/var/lib/vmpanel/traffic.json")
+TRAFFIC_INTERVAL = int(os.environ.get("VMAGENT_TRAFFIC_INTERVAL", "60"))
 DEFAULT_BRIDGE = os.environ.get("VMAGENT_BRIDGE", "br0")
 VNC_LISTEN = "127.0.0.1"  # nunca exponer VNC directamente: se accede vía proxy websocket

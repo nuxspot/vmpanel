@@ -6,7 +6,7 @@ import secrets
 import threading
 import time
 import uuid as uuidlib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import websockets
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
@@ -16,9 +16,9 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, config, tasks
+from . import agent_client, config, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
-from .models import VM, Backup, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot, Task, User
+from .models import VM, Backup, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot, Task, TrafficDaily, User
 from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, PlanIn, SnapshotCreate, TemplateIn,
                       UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
@@ -64,7 +64,8 @@ def iso(dt):
 
 def vm_out(vm: VM, admin=False):
     d = {"id": vm.id, "uuid": vm.uuid, "hostname": vm.hostname, "status": vm.status,
-         "suspended": vm.suspended, "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
+         "suspended": vm.suspended, "suspend_reason": vm.suspend_reason, "throttled": vm.throttled,
+         "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
          "plan": vm.plan.name if vm.plan else None, "os": vm.template.name if vm.template else None,
          "template_id": vm.template_id, "created_at": iso(vm.created_at),
@@ -98,7 +99,7 @@ def row(obj, *fields):
 
 NODE_F = ("id", "name", "api_url", "bridge", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb", "disk_limit_gb")
 PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
-          "max_snapshots", "max_backups", "auto_backups_keep")
+          "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps")
 TPL_F = ("id", "name", "filename", "enabled")
 
 
@@ -756,7 +757,7 @@ def admin_suspend(vm_id: int, me: User = Depends(admin_user), db: Session = Depe
         agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/stop")
     except agent_client.AgentError as e:
         raise HTTPException(502, str(e))
-    vm.suspended, vm.status = True, "stopped"
+    vm.suspended, vm.suspend_reason, vm.status = True, "admin", "stopped"
     new_task(db, vm, me, "suspend").status = "done"
     db.commit()
     return vm_out(vm, True)
@@ -765,10 +766,91 @@ def admin_suspend(vm_id: int, me: User = Depends(admin_user), db: Session = Depe
 @app.post("/api/admin/vms/{vm_id}/unsuspend")
 def admin_unsuspend(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
     vm = get_or_404(db, VM, vm_id)
-    vm.suspended = False
+    if vm.suspend_reason == "traffic":
+        # reactivar a mano una VM suspendida por tráfico: sin límite el resto del mes
+        vm.traffic_override_month = traffic.month_key()
+    vm.suspended, vm.suspend_reason = False, ""
     new_task(db, vm, me, "unsuspend").status = "done"
     db.commit()
     return vm_out(vm, True)
+
+
+# ---- tráfico ----
+def traffic_summary(db, vm: VM) -> dict:
+    in_b, out_b = traffic.month_usage(db, [vm.id]).get(vm.id, (0, 0))
+    limit = traffic.limit_bytes(vm)
+    used = traffic.counted(in_b, out_b)
+    return {"in": in_b, "out": out_b, "used": used, "limit": limit,
+            "percent": round(used / limit * 100, 1) if limit else None,
+            "throttled": vm.throttled, "suspended_traffic": vm.suspend_reason == "traffic",
+            "exempt": vm.traffic_override_month == traffic.month_key(),
+            "action": vm.plan.overage_action if vm.plan else "none",
+            "throttle_mbps": vm.plan.throttle_mbps if vm.plan else 0}
+
+
+@app.get("/api/vms/{vm_id}/traffic")
+def vm_traffic(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    start = traffic.month_start()
+    rows = {r.day: r for r in db.scalars(select(TrafficDaily).where(
+        TrafficDaily.vm_id == vm.id, TrafficDaily.day >= start, TrafficDaily.day < traffic.next_month(start)))}
+    days = []
+    d = start
+    while d < traffic.next_month(start):
+        r = rows.get(d)
+        days.append({"day": d.isoformat(), "in": r.in_bytes if r else 0, "out": r.out_bytes if r else 0,
+                     "future": d > traffic.today()})
+        d = date.fromordinal(d.toordinal() + 1)
+    history, m = [], start
+    for _ in range(6):
+        i, o = traffic.month_usage(db, [vm.id], m).get(vm.id, (0, 0))
+        history.append({"month": m.strftime("%Y-%m"), "in": i, "out": o, "used": traffic.counted(i, o)})
+        m = (m.replace(day=1) - timedelta(days=1)).replace(day=1)
+    return {"month": traffic.month_key(), "count_mode": config.TRAFFIC_COUNT,
+            **traffic_summary(db, vm), "days": days, "history": history}
+
+
+@app.get("/api/admin/traffic", dependencies=admin)
+def admin_traffic(db: Session = Depends(get_db)):
+    vms = list(db.scalars(select(VM)))
+    usage = traffic.month_usage(db, [v.id for v in vms])
+    out = []
+    for vm in vms:
+        i, o = usage.get(vm.id, (0, 0))
+        limit = traffic.limit_bytes(vm)
+        used = traffic.counted(i, o)
+        out.append({"id": vm.id, "hostname": vm.hostname, "user": vm.user.email, "node": vm.node.name,
+                    "in": i, "out": o, "used": used, "limit": limit,
+                    "percent": round(used / limit * 100, 1) if limit else None, "throttled": vm.throttled,
+                    "suspended_traffic": vm.suspend_reason == "traffic",
+                    "exempt": vm.traffic_override_month == traffic.month_key()})
+    out.sort(key=lambda r: r["used"], reverse=True)
+    return {"month": traffic.month_key(), "count_mode": config.TRAFFIC_COUNT, "items": out}
+
+
+@app.post("/api/admin/vms/{vm_id}/traffic/reset")
+def admin_traffic_reset(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Pone a cero el tráfico del mes actual (y levanta la limitación si la había)."""
+    vm = get_or_404(db, VM, vm_id)
+    start = traffic.month_start()
+    for r in db.scalars(select(TrafficDaily).where(TrafficDaily.vm_id == vm.id, TrafficDaily.day >= start)):
+        db.delete(r)
+    new_task(db, vm, me, "traffic-reset").status = "done"
+    db.commit()
+    traffic.enforce(db, vm)
+    return traffic_summary(db, vm)
+
+
+@app.post("/api/admin/vms/{vm_id}/traffic/exempt")
+def admin_traffic_exempt(vm_id: int, exempt: bool = True, me: User = Depends(admin_user),
+                         db: Session = Depends(get_db)):
+    """Quita (o vuelve a poner) el límite de tráfico a esta VM durante el mes actual."""
+    vm = get_or_404(db, VM, vm_id)
+    vm.traffic_override_month = traffic.month_key() if exempt else ""
+    new_task(db, vm, me, "traffic-exempt" if exempt else "traffic-unexempt").status = "done"
+    db.commit()
+    traffic.enforce(db, vm)
+    return traffic_summary(db, vm)
 
 
 @app.get("/api/admin/backups", dependencies=admin)
@@ -842,6 +924,9 @@ def auto_backup_loop():
             logging.exception("error en backups automáticos")
         time.sleep(60)
 
+
+if config.TRAFFIC_INTERVAL > 0:
+    traffic.start()
 
 if config.BACKUP_SCHEDULER:
     threading.Thread(target=auto_backup_loop, daemon=True, name="auto-backups").start()

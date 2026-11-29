@@ -51,7 +51,49 @@ const LABELS = { running: "encendido", stopped: "apagado", creating: "creando", 
   error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin",
   restoring: "restaurando", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
 const badge = (s, extra = "", label) => `<span class="badge ${esc(s)} ${extra}">${esc(label || LABELS[s] || s)}</span>`;
-const fmtDate = (s) => new Date(s).toLocaleString();
+const LOCALE = "es-ES";
+const fmtDate = (s) => new Date(s).toLocaleString(LOCALE);
+const vmBadges = (v) => (v.suspended ? badge("suspended", "", v.suspend_reason === "traffic" ? "suspendido (tráfico)" : "suspendido") : badge(v.status, "live"))
+  + (v.throttled ? " " + badge("pending", "", "velocidad limitada") : "");
+const MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const monthName = (key) => { const [y, m] = key.split("-").map(Number); return `${MONTHS[m - 1]} ${y}`; };
+const fmtGB = (b) => (b >= 1024 ** 4 ? (b / 1024 ** 4).toFixed(2) + " TB" : (b / 1024 ** 3).toFixed(b >= 100 * 1024 ** 3 ? 0 : 1) + " GB");
+
+// Barras apiladas por día (entrada abajo, salida arriba). Un solo eje, rejilla tenue, tooltip por día.
+function trafficChart(days) {
+  const max = Math.max(...days.map((d) => d.in + d.out), 1);
+  // escala "bonita" en la misma unidad que se muestra (KB/MB/GB/TB, base 1024): 1, 2, 2.5 o 5 × 10^n
+  const raw = max / 3, unit = 1024 ** Math.max(0, Math.min(4, Math.floor(Math.log(raw) / Math.log(1024))));
+  const r = raw / unit, pow = 10 ** Math.floor(Math.log10(r));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((v) => v >= r) * unit;
+  const top = step * 3;
+  const grid = [1, 2, 3].map((i) => `<div class="gl" style="bottom:${(i / 3) * 100}%"><span>${fmtBytes(step * i).replace(".0 ", " ")}</span></div>`).join("");
+  const cols = days.map((d, i) => {
+    const hin = (d.in / top) * 100, hout = (d.out / top) * 100;
+    const segs = (hout > 0 ? `<div class="seg out top" style="height:${hout}%"></div>` : "")
+      + (hin > 0 ? `<div class="seg in ${hout > 0 ? "" : "top"}" style="height:${hin}%"></div>` : "");
+    return `<div class="col" data-i="${i}" aria-label="${esc(d.day)}">${segs}</div>`;
+  }).join("");
+  const labels = days.map((d, i) => `<span>${(i + 1) % 5 === 0 || i === 0 ? Number(d.day.slice(8)) : ""}</span>`).join("");
+  return `<div class="chart" role="img" aria-label="Tráfico diario del mes">${grid}<div class="baseline"></div><div class="cols">${cols}</div></div><div class="xaxis">${labels}</div>`;
+}
+
+function bindChartTips(root, days) {
+  let tip = document.querySelector(".tip");
+  if (!tip) { tip = document.createElement("div"); tip.className = "tip hidden"; document.body.appendChild(tip); }
+  root.querySelectorAll(".col").forEach((c) => {
+    const d = days[Number(c.dataset.i)];
+    c.onmousemove = (e) => {
+      tip.innerHTML = `<b>${new Date(d.day + "T00:00:00").toLocaleDateString(LOCALE, { day: "numeric", month: "long" })}</b>
+        <div><i style="background:var(--series-in)"></i>Entrada ${fmtBytes(d.in)}</div>
+        <div><i style="background:var(--series-out)"></i>Salida ${fmtBytes(d.out)}</div>`;
+      tip.classList.remove("hidden");
+      const x = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8);
+      tip.style.left = x + "px"; tip.style.top = (e.clientY - tip.offsetHeight - 10) + "px";
+    };
+    c.onmouseleave = () => tip.classList.add("hidden");
+  });
+}
 
 // Formularios: lee los campos con name=..., convirtiendo números y checkboxes
 function formData(form) {
@@ -119,7 +161,7 @@ function shell(active, content) {
   if (ME.is_admin) {
     nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
       ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
-      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
   }
   app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
     <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
@@ -157,7 +199,7 @@ function vmTable(vms, admin) {
   return `<div class="table-wrap"><table><thead><tr><th>Hostname</th><th>Estado</th><th>IP</th><th>SO</th><th>Recursos</th>
     ${admin ? "<th>Nodo</th><th>Usuario</th>" : ""}<th></th></tr></thead><tbody>
     ${vms.map((v) => `<tr><td><a href="#/vm/${v.id}"><b>${esc(v.hostname)}</b></a></td>
-      <td>${v.suspended ? badge("suspended") : badge(v.status, "live")}</td><td class="mono">${esc(v.ips.join(", ") || "—")}</td>
+      <td>${vmBadges(v)}</td><td class="mono">${esc(v.ips.join(", ") || "—")}</td>
       <td>${esc(v.os || "—")}</td><td class="muted">${v.vcpus} vCPU · ${fmtMB(v.ram_mb)} · ${v.disk_gb} GB</td>
       ${admin ? `<td>${esc(v.node)}</td><td>${esc(v.user)}</td>` : ""}
       <td style="text-align:right"><a class="btn sm" href="#/vm/${v.id}">Gestionar</a></td></tr>`).join("")}
@@ -178,7 +220,7 @@ async function viewVM(id) {
   const render = () => {
     const locked = busy() || (vm.suspended && !ME.is_admin);
     shell(ME.is_admin && vm.user_id !== ME.id ? "/admin/vms" : "/", `
-      <div class="row between"><h1>${esc(vm.hostname)} ${vm.suspended ? badge("suspended") : badge(vm.status, "live")}</h1>
+      <div class="row between"><h1>${esc(vm.hostname)} ${vmBadges(vm)}</h1>
       <div class="row">
         <button class="btn" data-act="start" ${locked || vm.status === "running" ? "disabled" : ""}>▶ Encender</button>
         <button class="btn" data-act="reboot" ${locked ? "disabled" : ""}>↻ Reiniciar</button>
@@ -188,6 +230,7 @@ async function viewVM(id) {
       </div></div>
       ${vm.suspended ? `<div class="card" style="border-color:var(--err)">Este servidor está suspendido. Contacta con soporte.</div>` : ""}
       <div class="grid" id="stats">${["CPU", "RAM", "Disco (lectura / escritura)", "Red (RX / TX)"].map((k) => `<div class="stat"><div class="k">${k}</div><div class="v">—</div></div>`).join("")}</div>
+      <div class="card" id="traffic"><h2>Tráfico</h2><div class="muted">Cargando…</div></div>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><h2>Información</h2><div class="kv">
           <div>IP</div><div class="mono">${esc(vm.ips.join(", ") || "—")}</div>
@@ -256,7 +299,7 @@ async function viewVM(id) {
       try { await api("POST", `/vms/${id}/backups`); toast("Backup en curso. Puede tardar varios minutos."); refreshLists(); }
       catch (e) { toast(e.message, true); }
     };
-    loadTasks(); loadStats(); refreshLists();
+    loadTasks(); loadStats(); refreshLists(); loadTraffic();
   };
 
   const rowBtns = (it, readyActions) => it.status === "ready" ? readyActions
@@ -305,6 +348,58 @@ async function viewVM(id) {
     return r.items;
   }
 
+  let tick = 0, showTable = false;
+  async function loadTraffic() {
+    let t;
+    try { t = await api("GET", `/vms/${id}/traffic`); } catch { return; }
+    const el = $("#traffic"); if (!el) return;
+    const pct = t.percent;
+    const cls = pct == null ? "" : pct >= 100 ? "over" : pct >= 80 ? "warn" : "";
+    const actionTxt = { throttle: `la velocidad se reducirá a ${t.throttle_mbps} Mbit/s hasta fin de mes`,
+      suspend: "el servidor se suspenderá hasta fin de mes", none: "no se aplica ninguna restricción" }[t.action];
+    let notice = "";
+    if (t.suspended_traffic) notice = `<div class="notice err">⛔ Servidor suspendido por superar el tráfico mensual. Se reactivará automáticamente el día 1.</div>`;
+    else if (t.throttled) notice = `<div class="notice">⚠ Has superado el tráfico del mes: la velocidad está limitada a ${t.throttle_mbps} Mbit/s hasta el día 1.</div>`;
+    else if (t.exempt) notice = `<div class="notice">ℹ Sin límite de tráfico este mes (excepción del administrador).</div>`;
+    else if (pct != null && pct >= 100) notice = `<div class="notice err">⚠ Has superado el tráfico del mes (${pct}%). ${t.action === "none"
+      ? "Tu plan no aplica restricciones." : "En breve " + actionTxt + "."}</div>`;
+    else if (pct != null && pct >= 80) notice = `<div class="notice">⚠ Has usado el ${pct}% del tráfico del mes. Al llegar al 100% ${actionTxt}.</div>`;
+    const hist = t.history.filter((h) => h.used > 0 || h.month === t.month);
+    el.innerHTML = `<div class="row between"><h2 style="margin:0">Tráfico de ${monthName(t.month)}</h2>
+        <div class="legend"><span><i style="background:var(--series-in)"></i>Entrada</span><span><i style="background:var(--series-out)"></i>Salida</span></div></div>
+      <div class="traffic-grid">
+        <div>
+          <div class="hero">${fmtGB(t.used)} <small>${t.limit ? "de " + fmtGB(t.limit) : "· sin límite"}</small></div>
+          ${t.limit ? `<div class="bar lg"><i class="${cls}" style="width:${Math.min(100, pct)}%"></i></div><div class="muted">${pct}% usado</div>` : ""}
+          <div class="kv" style="grid-template-columns:auto 1fr;margin-top:12px;font-size:13px">
+            <div>Entrada</div><div>${fmtBytes(t.in)}</div><div>Salida</div><div>${fmtBytes(t.out)}</div>
+            <div>Cuenta</div><div>${t.count_mode === "out" ? "solo salida" : "entrada + salida"}</div></div>
+          ${notice}
+          ${ME.is_admin ? `<div class="row" style="margin-top:12px"><button class="btn sm" id="t-reset">Poner a cero este mes</button>
+            <button class="btn sm" id="t-exempt">${t.exempt ? "Restaurar límite" : "Sin límite este mes"}</button></div>` : ""}
+        </div>
+        <div>${trafficChart(t.days)}
+          <div class="row between" style="margin-top:8px"><span class="muted" style="font-size:12px">Por día (UTC)</span>
+          <button class="btn sm" id="t-table">${showTable ? "Ocultar tabla" : "Ver tabla"}</button></div>
+          <div id="t-tablewrap" class="${showTable ? "" : "hidden"}" style="margin-top:8px"><div class="table-wrap"><table>
+            <thead><tr><th>Mes</th><th>Entrada</th><th>Salida</th><th>Contabilizado</th></tr></thead><tbody>
+            ${hist.map((h) => `<tr><td>${monthName(h.month)}</td><td>${fmtBytes(h.in)}</td><td>${fmtBytes(h.out)}</td><td><b>${fmtGB(h.used)}</b></td></tr>`).join("")}
+            </tbody></table></div>
+            <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Día</th><th>Entrada</th><th>Salida</th></tr></thead><tbody>
+            ${t.days.filter((d) => !d.future).map((d) => `<tr><td>${Number(d.day.slice(8))}</td><td>${fmtBytes(d.in)}</td><td>${fmtBytes(d.out)}</td></tr>`).join("")}
+            </tbody></table></div></div>
+        </div>
+      </div>`;
+    bindChartTips(el, t.days);
+    $("#t-table").onclick = () => { showTable = !showTable; loadTraffic(); };
+    if (ME.is_admin) {
+      $("#t-reset").onclick = () => confirmBox("Se pondrá a cero el tráfico de este mes y se quitará la limitación si la había.", async () => {
+        await api("POST", `/admin/vms/${id}/traffic/reset`); vm = await api("GET", `/vms/${id}`); render(); });
+      $("#t-exempt").onclick = async () => {
+        await api("POST", `/admin/vms/${id}/traffic/exempt?exempt=${!t.exempt}`); vm = await api("GET", `/vms/${id}`); render(); };
+    }
+  }
+
   let listsBusy = false;
   async function refreshLists() {
     try {
@@ -350,6 +445,7 @@ async function viewVM(id) {
     } else {
       loadStats();
       if (listsBusy) refreshLists();
+      if (++tick % 12 === 0) loadTraffic();  // cada minuto
     }
   }, 5000));
 }
@@ -449,14 +545,18 @@ const viewNodes = () => viewCrud({
 const viewPlans = () => viewCrud({
   path: "/admin/plans", title: "Planes", endpoint: "/admin/plans",
   columns: [["name", "Nombre"], ["vcpus", "vCPU"], ["ram_mb", "RAM", fmtMB], ["disk_gb", "Disco", (v) => v + " GB"],
-    ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")],
+    ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")],
+    ["bandwidth_gb", "Tráfico/mes", (v, it) => (v ? `${v} GB · ${{ throttle: "limita", suspend: "suspende", none: "avisa" }[it.overage_action]}` : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")],
     ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")]],
   fields: () => () => [
     { name: "name", label: "Nombre", required: true }, { name: "vcpus", label: "vCPU", type: "number", value: 1 },
     { name: "ram_mb", label: "RAM (MB)", type: "number", value: 1024 }, { name: "disk_gb", label: "Disco (GB)", type: "number", value: 20 },
     { name: "net_speed_mbps", label: "Velocidad red Mbit/s (0 = sin límite)", type: "number", value: 0 },
     { name: "cpu_percent", label: "Límite CPU % (0 = sin límite)", type: "number", value: 0 },
-    { name: "bandwidth_gb", label: "Transferencia mensual GB (informativo)", type: "number", value: 0 },
+    { name: "bandwidth_gb", label: "Tráfico mensual GB (0 = ilimitado)", type: "number", value: 0 },
+    { name: "overage_action", label: "Al superar el tráfico", options: [{ value: "throttle", label: "Reducir velocidad" },
+      { value: "suspend", label: "Suspender hasta fin de mes" }, { value: "none", label: "Nada (solo informar)" }], value: "throttle" },
+    { name: "throttle_mbps", label: "Velocidad reducida (Mbit/s)", type: "number", value: 1 },
     { name: "max_snapshots", label: "Máximo de snapshots", type: "number", value: 2 },
     { name: "max_backups", label: "Máximo de backups manuales", type: "number", value: 2 },
     { name: "auto_backups_keep", label: "Backups diarios a conservar (0 = sin backups automáticos)", type: "number", value: 0, full: true },
@@ -530,6 +630,34 @@ async function viewBackups() {
   if (r.items.some((b) => ["pending", "running", "restoring", "deleting"].includes(b.status))) timers.push(setTimeout(route, 5000));
 }
 
+async function viewTraffic() {
+  const r = await api("GET", "/admin/traffic");
+  const total = r.items.reduce((a, v) => a + v.used, 0);
+  const over = r.items.filter((v) => v.percent != null && v.percent >= 100).length;
+  const near = r.items.filter((v) => v.percent != null && v.percent >= 80 && v.percent < 100).length;
+  const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  shell("/admin/traffic", `<h1>Tráfico de ${monthName(r.month)}</h1>
+    <div class="grid">${stat("Tráfico total", fmtGB(total))}${stat("Por encima del límite", over)}${stat("Por encima del 80%", near)}
+      ${stat("Se contabiliza", r.count_mode === "out" ? "Salida" : "Entrada + salida")}</div>
+    <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Servidor</th><th>Cliente</th><th>Entrada</th><th>Salida</th>
+      <th style="min-width:180px">Uso del mes</th><th>Estado</th><th></th></tr></thead><tbody>
+    ${r.items.map((v) => {
+      const cls = v.percent == null ? "" : v.percent >= 100 ? "over" : v.percent >= 80 ? "warn" : "";
+      const state = v.suspended_traffic ? badge("error", "", "suspendido") : v.throttled ? badge("pending", "", "limitado")
+        : v.exempt ? badge("stopped", "", "sin límite este mes") : "";
+      return `<tr><td><a href="#/vm/${v.id}"><b>${esc(v.hostname)}</b></a><div class="muted" style="font-size:12px">${esc(v.node)}</div></td>
+        <td>${esc(v.user)}</td><td>${fmtBytes(v.in)}</td><td>${fmtBytes(v.out)}</td>
+        <td><b>${fmtGB(v.used)}</b> <span class="muted">${v.limit ? "/ " + fmtGB(v.limit) + " · " + v.percent + "%" : "· sin límite"}</span>
+          ${v.limit ? `<div class="bar"><i class="${cls}" style="width:${Math.min(100, v.percent)}%"></i></div>` : ""}</td>
+        <td>${state}</td><td style="text-align:right"><button class="btn sm" data-reset="${v.id}" ${v.used ? "" : "disabled"}>Poner a cero</button></td></tr>`;
+    }).join("")}</tbody></table></div>` : `<div class="empty">Sin servidores.</div>`}</div>
+    <div class="card muted">Los contadores se leen de los nodos cada pocos minutos. El mes se cuenta del día 1 al último día (UTC);
+      el día 1 se levantan automáticamente las limitaciones y suspensiones por tráfico.</div>`);
+  document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => confirmBox("¿Poner a cero el tráfico de este mes?", async () => {
+    await api("POST", `/admin/vms/${b.dataset.reset}/traffic/reset`); toast("Tráfico reiniciado"); route(); })));
+  timers.push(setTimeout(route, 60000));
+}
+
 async function viewTasks() {
   const tasks = await api("GET", "/admin/tasks");
   shell("/admin/tasks", `<h1>Tareas</h1><div class="card">${tasks.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Acción</th><th>VM</th><th>Estado</th><th>Fecha</th><th>Mensaje</th></tr></thead><tbody>
@@ -563,6 +691,7 @@ async function route() {
     else if (h === "/admin/users") await viewUsers();
     else if (h === "/admin/tasks") await viewTasks();
     else if (h === "/admin/backups") await viewBackups();
+    else if (h === "/admin/traffic") await viewTraffic();
     else location.hash = "#/";
   } catch (e) { if (ME) toast(e.message, true); }
 }

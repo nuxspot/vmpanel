@@ -9,6 +9,10 @@ AGENT_TLS_VERIFY = os.environ.get("VMPANEL_AGENT_TLS_VERIFY", "true")
 # hora local (0-23) de la ronda diaria de backups automáticos
 BACKUP_HOUR = int(os.environ.get("VMPANEL_BACKUP_HOUR", "3"))
 BACKUP_SCHEDULER = os.environ.get("VMPANEL_BACKUP_SCHEDULER", "true").lower() == "true"
+# tráfico: cada cuántos segundos se leen los contadores de los nodos
+TRAFFIC_INTERVAL = int(os.environ.get("VMPANEL_TRAFFIC_INTERVAL", "300"))
+# qué cuenta para el límite mensual: "both" (entrada + salida) u "out" (solo salida)
+TRAFFIC_COUNT = os.environ.get("VMPANEL_TRAFFIC_COUNT", "both")
 COOKIE_SECURE = os.environ.get("VMPANEL_COOKIE_SECURE", "true").lower() == "true"
 
 

@@ -211,6 +211,48 @@ class LibvirtDriver:
         if purge_backups:
             shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
 
+    # ---------- tráfico y velocidad de red ----------
+    def raw_traffic(self, only_uuid=None):
+        """{uuid: (dispositivo_tap, rx_bytes, tx_bytes)} de las VMs encendidas."""
+        conn = self._conn()
+        try:
+            out = {}
+            for dom in conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE):
+                name = dom.name()
+                if not name.startswith("vm-"):
+                    continue
+                uuid = name[3:]
+                if only_uuid and uuid != only_uuid:
+                    continue
+                tgt = ET.fromstring(dom.XMLDesc(0)).find("./devices/interface/target")
+                if tgt is None:
+                    continue
+                try:
+                    st = dom.interfaceStats(tgt.get("dev"))
+                except libvirt.libvirtError:
+                    continue  # la VM se apagó entre medias
+                out[uuid] = (tgt.get("dev"), st[0], st[4])
+            return out
+        finally:
+            conn.close()
+
+    def set_net_speed(self, uuid: str, mbps: int):
+        """Cambia el límite de red en caliente y en la definición (0 = sin límite)."""
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            mac = ET.fromstring(dom.XMLDesc(0)).find("./devices/interface/mac").get("address")
+            kbytes = mbps * 125
+            params = {"inbound.average": kbytes, "outbound.average": kbytes}
+            flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG
+            if dom.isActive():
+                flags |= libvirt.VIR_DOMAIN_AFFECT_LIVE
+            dom.setInterfaceParameters(mac, params, flags)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
     # ---------- snapshots (internos qcow2) ----------
     def snapshot_list(self, uuid: str):
         conn = self._conn()

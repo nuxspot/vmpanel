@@ -2,10 +2,12 @@
   --bg: #f4f6fa; --panel: #ffffff; --text: #1d2433; --muted: #6b7489; --border: #e1e5ee;
   --accent: #2f6fed; --accent-2: #1f55c4; --side: #141b2d; --side-text: #c6cde0;
   --ok: #17a05d; --warn: #d98a06; --err: #d93a3a; --radius: 10px;
+  --series-in: #257de0; --series-out: #f47230; --grid: #e9ecf2;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #0f1420; --panel: #171e2e; --text: #e6e9f2; --muted: #8d96ad; --border: #263048;
-          --side: #0b0f19; --side-text: #aeb7cc; }
+          --side: #0b0f19; --side-text: #aeb7cc;
+          --series-in: #338ced; --series-out: #e76624; --grid: #222b3f; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
@@ -77,3 +79,35 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
   .form-grid { grid-template-columns: 1fr; }
 }
 .form-grid .full { grid-column: 1 / -1; }
+
+/* ---- tráfico ---- */
+.hero { font-size: 30px; font-weight: 700; letter-spacing: -.01em; }
+.hero small { font-size: 15px; font-weight: 500; color: var(--muted); }
+.bar.lg { height: 10px; margin: 10px 0 6px; }
+.bar > i.warn { background: var(--warn); }
+.bar > i.over { background: var(--err); }
+.notice { border-radius: 8px; padding: 10px 12px; margin-top: 12px; background: rgba(217,138,6,.12); color: var(--text); }
+.notice.err { background: rgba(217,58,58,.12); }
+.legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.chart { position: relative; height: 180px; margin: 10px 0 4px 52px; }
+.chart .gl { position: absolute; left: 0; right: 0; border-top: 1px solid var(--grid); }
+.chart .gl span { position: absolute; right: calc(100% + 8px); top: -8px; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.chart .cols { position: absolute; inset: 0; display: flex; align-items: flex-end; gap: 2px; }
+.chart .col { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; cursor: default; min-width: 0; }
+.chart .col:hover { background: rgba(127,127,127,.08); border-radius: 4px 4px 0 0; }
+.chart .seg { width: 70%; max-width: 18px; }
+.chart .seg.out { background: var(--series-out); }
+.chart .seg.in { background: var(--series-in); }
+.chart .seg.top { border-radius: 4px 4px 0 0; }
+.chart .seg + .seg { margin-top: 2px; }
+.chart .baseline { position: absolute; left: 0; right: 0; bottom: 0; border-top: 1px solid var(--muted); opacity: .5; }
+.xaxis { display: flex; gap: 2px; margin-left: 52px; font-size: 11px; color: var(--muted); }
+.xaxis span { flex: 1; text-align: center; min-width: 0; }
+.tip { position: fixed; z-index: 40; pointer-events: none; background: var(--panel); color: var(--text); border: 1px solid var(--border);
+       border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+.tip b { display: block; margin-bottom: 4px; }
+.tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+.traffic-grid { display: grid; grid-template-columns: minmax(220px, 1fr) 3fr; gap: 24px; margin-top: 12px; align-items: start; }
+.traffic-grid > * { min-width: 0; }
+@media (max-width: 900px) { .traffic-grid { grid-template-columns: 1fr; } }

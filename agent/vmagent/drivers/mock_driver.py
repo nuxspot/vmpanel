@@ -38,7 +38,7 @@ class MockDriver:
         with _lock:
             d = self._load()
             d[spec.uuid] = {"state": "running", "ram_mb": spec.ram_mb, "disk_gb": spec.disk_gb,
-                            "vcpus": spec.vcpus}
+                            "vcpus": spec.vcpus, "net_speed_mbps": spec.net_speed_mbps}
             self._save(d)
 
     def reinstall(self, spec: VMSpec):
@@ -57,7 +57,11 @@ class MockDriver:
             d = self._load()
             if uuid not in d:
                 raise DriverError("VM no encontrada en el nodo")
-            d[uuid]["state"] = {"start": "running", "reboot": "running"}.get(action, "stopped")
+            new_state = {"start": "running", "reboot": "running"}.get(action, "stopped")
+            if new_state != d[uuid]["state"] and "tap" in d[uuid]:
+                n = int(d[uuid]["tap"]["dev"][4:]) + 1
+                d[uuid]["tap"] = {"dev": f"vnet{n}", "rx": 0, "tx": 0}
+            d[uuid]["state"] = new_state
             self._save(d)
 
     def delete(self, uuid, purge_backups=True):
@@ -152,3 +156,27 @@ class MockDriver:
             if uuid in d:
                 d[uuid].get("backups", {}).pop(str(backup_id), None)
                 self._save(d)
+
+    # ---- tráfico simulado ----
+    def raw_traffic(self, only_uuid=None):
+        """Cada lectura suma tráfico aleatorio (VMAGENT_MOCK_TRAFFIC_MB de media por lectura)."""
+        avg = float(os.environ.get("VMAGENT_MOCK_TRAFFIC_MB", "50")) * 1024**2
+        out = {}
+        with _lock:
+            d = self._load()
+            for uuid, v in d.items():
+                if v["state"] != "running" or (only_uuid and uuid != only_uuid):
+                    continue
+                t = v.setdefault("tap", {"dev": "vnet0", "rx": 0, "tx": 0})
+                factor = 0.02 if 0 < v.get("net_speed_mbps", 0) <= 10 else 1.0  # limitada: casi nada
+                t["rx"] += int(random.uniform(0.2, 0.6) * avg * factor)
+                t["tx"] += int(random.uniform(0.6, 1.4) * avg * factor)
+                out[uuid] = (t["dev"], t["rx"], t["tx"])
+            self._save(d)
+        return out
+
+    def set_net_speed(self, uuid, mbps):
+        with _lock:
+            d = self._load()
+            self._vm(d, uuid)["net_speed_mbps"] = mbps
+            self._save(d)

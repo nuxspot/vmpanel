@@ -38,6 +38,8 @@ class PlanIn(BaseModel):
     max_snapshots: int = Field(default=2, ge=0, le=50)
     max_backups: int = Field(default=2, ge=0, le=100)
     auto_backups_keep: int = Field(default=0, ge=0, le=60)
+    overage_action: str = Field(default="throttle", pattern=r"^(none|throttle|suspend)$")
+    throttle_mbps: int = Field(default=1, ge=1, le=10000)
 
 
 class TemplateIn(BaseModel):

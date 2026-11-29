@@ -27,6 +27,8 @@ en el navegador.
 - Creación de VMs con elección automática del nodo más libre.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
 - Backups automáticos diarios por plan con rotación, y vista global de backups y espacio ocupado.
+- Contador de tráfico mensual con límite por plan: reduce la velocidad o suspende al superarlo, y lo
+  levanta solo el día 1. Incluye puesta a cero y excepción por VM.
 
 **Cliente**
 - Encender, reiniciar, apagar (ACPI) y forzar el apagado.
@@ -35,6 +37,7 @@ en el navegador.
 - Reinstalación del SO con nueva contraseña root y clave SSH opcional.
 - **Snapshots**: puntos de restauración rápidos para volver atrás en segundos.
 - **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
+- **Tráfico**: consumo del mes con gráfico diario, historial de 6 meses y avisos al 80 % y al 100 %.
 - Cambio de contraseña de la cuenta.
 
 **Seguridad**
@@ -105,6 +108,24 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 - El panel ejecuta los backups automáticos en su propio proceso. Ejecútalo con **un solo worker** de uvicorn
   (así lo deja `install-panel.sh`); con varios workers la ronda se lanzaría varias veces.
 
+## Contador de tráfico mensual
+
+- **Cómo se mide.** Cada minuto el agente lee los contadores de la interfaz de red de cada VM en el host. Los acumula
+  en `/var/lib/vmpanel/traffic.json`, así que los totales no se pierden aunque la VM se apague o el agente se
+  reinicie. El panel recoge esos totales cada `VMPANEL_TRAFFIC_INTERVAL` segundos (5 minutos por defecto) y los guarda por día.
+- **Qué se cuenta.** Por defecto, entrada + salida desde el punto de vista de la VM. Con `VMPANEL_TRAFFIC_COUNT=out`
+  solo cuenta la salida.
+- **Periodo.** Mes natural en UTC, del día 1 al último día del mes.
+- **Límite.** Es el campo `bandwidth_gb` del plan (0 = ilimitado). Al superarlo se aplica `overage_action`:
+  - `throttle`: baja la velocidad a `throttle_mbps` en caliente y la mantiene aunque se reinstale.
+  - `suspend`: apaga la VM y la marca como suspendida por tráfico.
+  - `none`: solo informa.
+- **Al empezar el mes**, o al poner a cero el tráfico, subir el límite del plan o marcar la VM como
+  "sin límite este mes", el panel devuelve la velocidad normal y reactiva las VMs suspendidas por tráfico.
+  Si un administrador reactiva a mano una VM suspendida por tráfico, queda sin límite el resto de ese mes.
+- **Al actualizar desde una versión anterior:** `bandwidth_gb` era informativo y ahora se aplica, con
+  `throttle` por defecto. Revisa tus planes.
+
 ## Desarrollo sin KVM (modo simulado)
 
 ```bash
@@ -130,11 +151,15 @@ La documentación de la API está en `/api/docs`.
 | `VMPANEL_NOVNC_DIR` | `/usr/share/novnc` | Ruta de noVNC (`apt install novnc`) |
 | `VMPANEL_BACKUP_HOUR` | `3` | Hora local (0-23) de la ronda diaria de backups automáticos |
 | `VMPANEL_BACKUP_SCHEDULER` | `true` | Pon `false` para desactivar los backups automáticos |
+| `VMPANEL_TRAFFIC_INTERVAL` | `300` | Segundos entre lecturas del tráfico de los nodos (`0` lo desactiva) |
+| `VMPANEL_TRAFFIC_COUNT` | `both` | Qué cuenta para el límite: `both` (entrada + salida) u `out` (solo salida) |
 | `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
 | `VMAGENT_STORAGE_DIR` / `VMAGENT_TEMPLATE_DIR` | `/var/lib/vmpanel/{disks,templates}` | Discos de las VMs e imágenes base |
 | `VMAGENT_BACKUP_DIR` | `/var/lib/vmpanel/backups` | Destino de los backups (mejor en otro disco o en un NFS) |
+| `VMAGENT_TRAFFIC_FILE` | `/var/lib/vmpanel/traffic.json` | Totales de tráfico acumulados por VM |
+| `VMAGENT_TRAFFIC_INTERVAL` | `60` | Segundos entre lecturas de los contadores de red |
 
 ## Limitaciones actuales y siguientes pasos
 
@@ -145,7 +170,8 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Snapshots y backups (manuales y automáticos con rotación).
 - [ ] Backups remotos (S3/SFTP), backups incrementales y descarga de backups por el cliente.
 - [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
-- [ ] Contador de tráfico mensual y suspensión automática al superar el límite.
+- [x] Contador de tráfico mensual con limitación o suspensión automática.
+- [ ] Ciclo de facturación por VM (ahora es el mes natural) y avisos por email.
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

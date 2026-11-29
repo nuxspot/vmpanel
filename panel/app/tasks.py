@@ -13,10 +13,17 @@ from .models import VM, Backup, IPAddress, Snapshot, Task
 log = logging.getLogger("vmpanel.tasks")
 
 
+def effective_speed(vm: VM) -> int:
+    """Velocidad de red a aplicar: la del plan, o la reducida si superó el tráfico del mes."""
+    if vm.throttled and vm.plan:
+        return vm.plan.throttle_mbps
+    return vm.net_speed_mbps
+
+
 def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
     spec = {"uuid": vm.uuid, "hostname": vm.hostname, "vcpus": vm.vcpus, "ram_mb": vm.ram_mb,
             "disk_gb": vm.disk_gb, "template": vm.template.filename, "mac": vm.mac,
-            "bridge": vm.node.bridge, "net_speed_mbps": vm.net_speed_mbps,
+            "bridge": vm.node.bridge, "net_speed_mbps": effective_speed(vm),
             "cpu_percent": vm.cpu_percent, "password": password, "ssh_key": ssh_key or None}
     if vm.ips:
         ip = vm.ips[0]

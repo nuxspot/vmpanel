@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from sqlalchemy import BigInteger, ForeignKey, String, Text, UniqueConstraint
@@ -47,7 +47,9 @@ class Plan(Base):
     disk_gb: Mapped[int]
     net_speed_mbps: Mapped[int] = mapped_column(default=0)
     cpu_percent: Mapped[int] = mapped_column(default=0)
-    bandwidth_gb: Mapped[int] = mapped_column(default=0)  # informativo (0 = ilimitado)
+    bandwidth_gb: Mapped[int] = mapped_column(default=0)  # tráfico mensual en GB (0 = ilimitado)
+    overage_action: Mapped[str] = mapped_column(String(10), default="throttle")  # none | throttle | suspend
+    throttle_mbps: Mapped[int] = mapped_column(default=1)  # velocidad al superar el límite
     max_snapshots: Mapped[int] = mapped_column(default=2)
     max_backups: Mapped[int] = mapped_column(default=2)        # backups manuales
     auto_backups_keep: Mapped[int] = mapped_column(default=0)  # backups diarios a conservar (0 = desactivado)
@@ -100,6 +102,12 @@ class VM(Base):
     # creating | running | stopped | suspended | error | deleting | reinstalling
     status: Mapped[str] = mapped_column(String(20), default="creating")
     suspended: Mapped[bool] = mapped_column(default=False)
+    suspend_reason: Mapped[str] = mapped_column(String(20), default="")  # admin | traffic
+    throttled: Mapped[bool] = mapped_column(default=False)  # velocidad reducida por exceso de tráfico
+    traffic_override_month: Mapped[str] = mapped_column(String(7), default="")  # "2026-11": sin límite ese mes
+    # últimos totales vistos en el agente (bytes); el panel acumula la diferencia
+    traffic_in_seen: Mapped[int] = mapped_column(BigInteger, default=0)
+    traffic_out_seen: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[datetime] = mapped_column(default=now)
     user: Mapped[User] = relationship(back_populates="vms")
     node: Mapped[Node] = relationship(back_populates="vms")
@@ -110,6 +118,18 @@ class VM(Base):
                                                        order_by="Snapshot.id.desc()")
     backups: Mapped[list["Backup"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
                                                    order_by="Backup.id.desc()")
+    traffic: Mapped[list["TrafficDaily"]] = relationship(cascade="all, delete-orphan")
+
+
+class TrafficDaily(Base):
+    """Tráfico por VM y día (UTC), desde el punto de vista de la VM."""
+    __tablename__ = "traffic_daily"
+    __table_args__ = (UniqueConstraint("vm_id", "day"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    vm_id: Mapped[int] = mapped_column(ForeignKey("vms.id"), index=True)
+    day: Mapped[date]
+    in_bytes: Mapped[int] = mapped_column(BigInteger, default=0)   # recibido por la VM
+    out_bytes: Mapped[int] = mapped_column(BigInteger, default=0)  # enviado por la VM
 
 
 class Snapshot(Base):
