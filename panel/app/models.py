@@ -1,0 +1,117 @@
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .db import Base
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    is_admin: Mapped[bool] = mapped_column(default=False)
+    max_vms: Mapped[int] = mapped_column(default=5)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    vms: Mapped[list["VM"]] = relationship(back_populates="user")
+
+
+class Node(Base):
+    __tablename__ = "nodes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    api_url: Mapped[str] = mapped_column(String(255))       # https://node1:8443
+    api_token: Mapped[str] = mapped_column(String(255))
+    bridge: Mapped[str] = mapped_column(String(50), default="br0")
+    tls_cert: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # cert autofirmado del agente (PEM)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    # overcommit: recursos que el panel permite asignar en este nodo
+    cpu_limit: Mapped[int] = mapped_column(default=0)        # vCPUs totales (0 = sin límite)
+    ram_limit_mb: Mapped[int] = mapped_column(default=0)
+    disk_limit_gb: Mapped[int] = mapped_column(default=0)
+    vms: Mapped[list["VM"]] = relationship(back_populates="node")
+
+
+class Plan(Base):
+    __tablename__ = "plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    vcpus: Mapped[int]
+    ram_mb: Mapped[int]
+    disk_gb: Mapped[int]
+    net_speed_mbps: Mapped[int] = mapped_column(default=0)
+    cpu_percent: Mapped[int] = mapped_column(default=0)
+    bandwidth_gb: Mapped[int] = mapped_column(default=0)  # informativo (0 = ilimitado)
+
+
+class OSTemplate(Base):
+    __tablename__ = "os_templates"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))           # "Ubuntu 24.04"
+    filename: Mapped[str] = mapped_column(String(255))       # noble-server-cloudimg-amd64.img
+    enabled: Mapped[bool] = mapped_column(default=True)
+
+
+class IPPool(Base):
+    __tablename__ = "ip_pools"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    node_id: Mapped[Optional[int]] = mapped_column(ForeignKey("nodes.id"), nullable=True)
+    gateway: Mapped[str] = mapped_column(String(64))
+    prefix: Mapped[int] = mapped_column(default=24)
+    dns: Mapped[str] = mapped_column(String(255), default="1.1.1.1,8.8.8.8")
+    ips: Mapped[list["IPAddress"]] = relationship(back_populates="pool", cascade="all, delete-orphan")
+
+
+class IPAddress(Base):
+    __tablename__ = "ip_addresses"
+    __table_args__ = (UniqueConstraint("address"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pool_id: Mapped[int] = mapped_column(ForeignKey("ip_pools.id"))
+    address: Mapped[str] = mapped_column(String(64))
+    vm_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vms.id"), nullable=True)
+    pool: Mapped[IPPool] = relationship(back_populates="ips")
+
+
+class VM(Base):
+    __tablename__ = "vms"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    hostname: Mapped[str] = mapped_column(String(255))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"))
+    plan_id: Mapped[Optional[int]] = mapped_column(ForeignKey("plans.id"), nullable=True)
+    template_id: Mapped[Optional[int]] = mapped_column(ForeignKey("os_templates.id"), nullable=True)
+    mac: Mapped[str] = mapped_column(String(17))
+    vcpus: Mapped[int]
+    ram_mb: Mapped[int]
+    disk_gb: Mapped[int]
+    net_speed_mbps: Mapped[int] = mapped_column(default=0)
+    cpu_percent: Mapped[int] = mapped_column(default=0)
+    # creating | running | stopped | suspended | error | deleting | reinstalling
+    status: Mapped[str] = mapped_column(String(20), default="creating")
+    suspended: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    user: Mapped[User] = relationship(back_populates="vms")
+    node: Mapped[Node] = relationship(back_populates="vms")
+    plan: Mapped[Optional[Plan]] = relationship()
+    template: Mapped[Optional[OSTemplate]] = relationship()
+    ips: Mapped[list[IPAddress]] = relationship()
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    vm_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vms.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    action: Mapped[str] = mapped_column(String(50))
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|running|done|failed
+    message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    updated_at: Mapped[datetime] = mapped_column(default=now, onupdate=now)

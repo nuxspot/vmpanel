@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consola VNC</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f19; color: #c6cde0; font: 13px system-ui, sans-serif; }
+  #bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #141b2d; }
+  #bar button { background: #22304d; color: #fff; border: 0; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+  #bar button:hover { background: #2f6fed; }
+  #status { margin-left: auto; }
+  #screen { height: calc(100% - 44px); }
+</style>
+</head>
+<body>
+<div id="bar">
+  <button id="cad">Ctrl+Alt+Supr</button>
+  <button id="paste">Pegar texto</button>
+  <button id="full">Pantalla completa</button>
+  <span id="status">Conectando…</span>
+</div>
+<div id="screen"></div>
+<script type="module">
+  import RFB from "/novnc/core/rfb.js";
+  const status = document.getElementById("status");
+  const vmId = location.pathname.split("/").pop();
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let rfb;
+  try {
+    rfb = new RFB(document.getElementById("screen"), `${proto}://${location.host}/api/vms/${vmId}/console`);
+  } catch (e) { status.textContent = "Error: " + e.message; throw e; }
+  rfb.scaleViewport = true;
+  rfb.resizeSession = false;
+  rfb.addEventListener("connect", () => (status.textContent = "Conectado"));
+  rfb.addEventListener("disconnect", (e) => (status.textContent = e.detail.clean ? "Desconectado" : "Conexión perdida (¿VM apagada?)"));
+  document.getElementById("cad").onclick = () => rfb.sendCtrlAltDel();
+  document.getElementById("full").onclick = () => document.documentElement.requestFullscreen?.();
+  // Teclea el texto carácter a carácter (útil para pegar contraseñas en la consola)
+  document.getElementById("paste").onclick = () => {
+    const text = prompt("Texto a escribir en la consola:");
+    if (!text) return;
+    for (const ch of text) {
+      const code = ch.charCodeAt(0);
+      rfb.sendKey(code < 256 ? code : 0x01000000 + code);
+    }
+  };
+</script>
+<script>
+  // si noVNC no está instalado en el servidor, el import falla: avisarlo
+  window.addEventListener("error", (e) => {
+    if (String(e.filename || "").includes("/novnc/")) document.getElementById("status").textContent = "noVNC no instalado (sudo apt install novnc)";
+  }, true);
+</script>
+</body>
+</html>

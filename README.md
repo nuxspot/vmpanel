@@ -1,0 +1,123 @@
+# VMPanel
+
+Panel de control de servidores virtuales (VPS) para **Ubuntu + KVM/libvirt**, hecho desde cero.
+Tiene un área de administrador para gestionar nodos, planes, plantillas de SO, IPs, usuarios y VMs,
+y un área de cliente para encender, apagar, reinstalar, ver estadísticas y abrir la consola VNC
+en el navegador.
+
+```
+ Navegador ──HTTPS──▶  Panel (FastAPI + SPA)  ──HTTPS + token──▶  Agente (nodo 1)  ──libvirt──▶ KVM
+   noVNC   ◀──WSS───   proxy de consola       ◀──────WSS────────  proxy VNC 127.0.0.1           VMs
+                       BD (SQLite/PostgreSQL)                     Agente (nodo 2) ...
+```
+
+| Componente | Ruta | Qué hace |
+|---|---|---|
+| Panel | `panel/` | API REST, autenticación, base de datos, cola de tareas, frontend y proxy websocket de la consola |
+| Agente | `agent/` | Corre en cada nodo KVM: crea discos qcow2, ISO de cloud-init, define VMs en libvirt, estadísticas, proxy VNC |
+| Scripts | `scripts/` | Instaladores para Ubuntu, descarga de imágenes cloud y ejemplo de bridge |
+
+## Funciones
+
+**Administrador**
+- Nodos múltiples con límites de vCPU, RAM y disco (overcommit) y estado en vivo.
+- Planes: vCPU, RAM, disco, velocidad de red (Mbit/s) y límite de CPU (%).
+- Plantillas de SO a partir de imágenes cloud: Ubuntu, Debian, AlmaLinux, Rocky.
+- Pools de IP por nodo o globales, con asignación automática.
+- Creación de VMs con elección automática del nodo más libre.
+- Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
+
+**Cliente**
+- Encender, reiniciar, apagar (ACPI) y forzar el apagado.
+- Consola VNC en el navegador (noVNC): Ctrl+Alt+Supr, pegar texto, pantalla completa.
+- Estadísticas de CPU, RAM, disco y red.
+- Reinstalación del SO con nueva contraseña root y clave SSH opcional.
+- Cambio de contraseña de la cuenta.
+
+**Seguridad**
+- El VNC escucha solo en 127.0.0.1 del nodo y se accede a través del panel, con la autenticación del usuario.
+- Agente protegido con token y TLS (certificado autofirmado fijado por nodo).
+- Anti-spoofing de IP/MAC/ARP con el nwfilter `clean-traffic` de libvirt.
+- Contraseñas con scrypt, cookie de sesión `HttpOnly` + `SameSite=Strict`, comprobación de `Origin` en el websocket.
+- Las sesiones se invalidan al cambiar la contraseña.
+
+## Instalación en Ubuntu 22.04 / 24.04
+
+Necesitas al menos un servidor con virtualización por hardware (VT-x/AMD-V). El panel y el nodo
+pueden estar en la misma máquina o separados.
+
+### 1. Nodo KVM (en cada servidor físico)
+
+1. Configura un bridge `br0` para que las VMs tengan IP pública. Usa `scripts/netplan-bridge-example.yaml`
+   y aplícalo con `sudo netplan try`.
+2. Instala el agente:
+
+   ```bash
+   git clone <tu-repo> vmpanel && cd vmpanel
+   sudo PANEL_IP=<IP_DEL_PANEL> ./scripts/install-agent.sh
+   sudo ./scripts/download-templates.sh ubuntu-24.04 debian-12
+   ```
+
+Al terminar, el script muestra la **URL**, el **token** y el **certificado TLS** del nodo.
+Los necesitarás en el panel.
+
+### 2. Panel
+
+```bash
+sudo DOMAIN=panel.tudominio.com EMAIL=tu@correo.com ./scripts/install-panel.sh
+```
+
+El script instala nginx, Let's Encrypt, noVNC y el servicio `vmpanel-panel`, y te pide el email
+del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
+
+### 3. Puesta en marcha
+
+1. **Nodos → Añadir**: pega la URL, el token y el certificado que mostró `install-agent.sh`.
+2. **Plantillas de SO → Añadir**: por ejemplo, nombre `Ubuntu 24.04 LTS` y archivo `ubuntu-24.04.img`.
+3. **Planes → Añadir**: por ejemplo, 1 vCPU, 1024 MB y 25 GB.
+4. **Pools de IP → Añadir**: el rango de IPs públicas, el gateway y la máscara.
+5. **Usuarios → Añadir**: crea la cuenta del cliente.
+6. **Servidores virtuales → Crear servidor**.
+
+## Desarrollo sin KVM (modo simulado)
+
+```bash
+pip install -r panel/requirements.txt -r agent/requirements.txt
+# Terminal 1: agente simulado
+cd agent && VMAGENT_TOKEN=devtoken-1234567890abcdef VMAGENT_DRIVER=mock uvicorn vmagent.main:app --port 8443
+# Terminal 2: panel
+cd panel && VMPANEL_SECRET_KEY=dev VMPANEL_COOKIE_SECURE=false uvicorn app.main:app --port 8000
+cd panel && python cli.py create-admin admin@test.com
+```
+
+Abre http://127.0.0.1:8000 y añade el nodo con la URL `http://127.0.0.1:8443` y el token `devtoken-1234567890abcdef`.
+La documentación de la API está en `/api/docs`.
+
+## Variables de entorno
+
+| Variable | Por defecto | Descripción |
+|---|---|---|
+| `VMPANEL_DATABASE_URL` | `sqlite:///./vmpanel.db` | También admite `postgresql://user:pass@host/db` |
+| `VMPANEL_SECRET_KEY` | aleatoria | Firma las sesiones. **Fíjala**, o las sesiones se cerrarán al reiniciar |
+| `VMPANEL_COOKIE_SECURE` | `true` | Pon `false` solo si sirves el panel por HTTP |
+| `VMPANEL_AGENT_TLS_VERIFY` | `true` | Para nodos sin certificado guardado: `true`, `false` o la ruta a un CA bundle |
+| `VMPANEL_NOVNC_DIR` | `/usr/share/novnc` | Ruta de noVNC (`apt install novnc`) |
+| `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
+| `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
+| `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
+| `VMAGENT_STORAGE_DIR` / `VMAGENT_TEMPLATE_DIR` | `/var/lib/vmpanel/{disks,templates}` | Discos de las VMs e imágenes base |
+
+## Limitaciones actuales y siguientes pasos
+
+Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
+
+- [ ] Cola de tareas persistente (Celery/RQ). Ahora las tareas corren en hilos: si el panel se reinicia
+      durante una creación, la tarea se marca como fallida y la VM queda en `error` (se puede reinstalar).
+- [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2), snapshots y backups programados.
+- [ ] Contador de tráfico mensual y suspensión automática al superar el límite.
+- [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
+- [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
+- [ ] Montaje de ISOs propias y modo rescate.
+- [ ] 2FA, API keys para clientes, módulo de WHMCS y registro de auditoría.
+- [ ] Gráficas históricas (guardar las estadísticas en series temporales).
+- [ ] Contenedores LXC además de KVM.

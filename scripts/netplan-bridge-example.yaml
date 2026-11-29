@@ -1,0 +1,21 @@
+# /etc/netplan/01-bridge.yaml — ejemplo: mueve la IP del nodo de la NIC física (eno1) al bridge br0
+# para que las VMs salgan directamente a la red con sus IPs públicas.
+# ¡Cuidado! Si lo haces por SSH y te equivocas pierdes el acceso. Usa 'sudo netplan try'.
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eno1:
+      dhcp4: false
+  bridges:
+    br0:
+      interfaces: [eno1]
+      addresses: [203.0.113.2/24]
+      routes:
+        - to: default
+          via: 203.0.113.1
+      nameservers:
+        addresses: [1.1.1.1, 8.8.8.8]
+      parameters:
+        stp: false
+        forward-delay: 0

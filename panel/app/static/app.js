@@ -1,0 +1,462 @@
+// VMPanel — SPA sin dependencias. Rutas por hash (#/...).
+"use strict";
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const app = $("#app");
+let ME = null;
+let timers = [];
+
+// ---------------- utilidades ----------------
+async function api(method, path, body) {
+  const res = await fetch("/api" + path, {
+    method, credentials: "same-origin",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401 && path !== "/auth/login") { ME = null; location.hash = "#/login"; throw new Error("sesión expirada"); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    let msg = data.detail;
+    if (Array.isArray(msg)) msg = msg.map((d) => `${d.loc?.slice(-1)[0]}: ${d.msg}`).join("; ");
+    throw new Error(msg || res.statusText);
+  }
+  return data;
+}
+
+function toast(msg, err = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (err ? " err" : "");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.add("hidden"), 4000);
+}
+
+function modal(html) {
+  $("#modal-box").innerHTML = html;
+  $("#modal").classList.remove("hidden");
+  return $("#modal-box");
+}
+function closeModal() { $("#modal").classList.add("hidden"); }
+$("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
+
+const fmtMB = (mb) => (mb >= 1024 ? (mb / 1024).toFixed(mb % 1024 ? 1 : 0) + " GB" : mb + " MB");
+const fmtBytes = (b) => {
+  if (b == null) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return b.toFixed(i ? 1 : 0) + " " + u[i];
+};
+const LABELS = { running: "encendido", stopped: "apagado", creating: "creando", reinstalling: "reinstalando", deleting: "eliminando",
+  error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin" };
+const badge = (s, extra = "", label) => `<span class="badge ${esc(s)} ${extra}">${esc(label || LABELS[s] || s)}</span>`;
+const fmtDate = (s) => new Date(s).toLocaleString();
+
+// Formularios: lee los campos con name=..., convirtiendo números y checkboxes
+function formData(form) {
+  const out = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === "checkbox") out[el.name] = el.checked;
+    else if (el.type === "number") out[el.name] = el.value === "" ? null : Number(el.value);
+    else if (el.dataset.int !== undefined) out[el.name] = el.value === "" ? null : Number(el.value);
+    else out[el.name] = el.value === "" ? null : el.value;
+  }
+  return out;
+}
+
+function field(f, value) {
+  const v = value ?? f.value ?? "";
+  if (f.type === "checkbox")
+    return `<label class="check"><input type="checkbox" name="${f.name}" ${v ? "checked" : ""}> ${esc(f.label)}</label>`;
+  let input;
+  if (f.options) {
+    input = `<select name="${f.name}" ${f.int ? "data-int" : ""}>` +
+      f.options.map((o) => `<option value="${esc(o.value)}" ${String(o.value) === String(v) ? "selected" : ""}>${esc(o.label)}</option>`).join("") +
+      `</select>`;
+  } else if (f.type === "textarea") {
+    input = `<textarea name="${f.name}" rows="3" placeholder="${esc(f.placeholder || "")}">${esc(v)}</textarea>`;
+  } else {
+    input = `<input name="${f.name}" type="${f.type || "text"}" value="${esc(v)}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""}>`;
+  }
+  return `<div class="${f.full ? "full" : ""}"><label>${esc(f.label)}</label>${input}</div>`;
+}
+
+// Diálogo genérico de formulario. onSubmit(data) -> promesa
+function formModal(title, fields, values, onSubmit, submitLabel = "Guardar") {
+  const box = modal(`<h2>${esc(title)}</h2><form><div class="form-grid">${fields.map((f) => field(f, values?.[f.name])).join("")}</div>
+    <div class="row" style="margin-top:18px;justify-content:flex-end"><button type="button" class="btn" data-close>Cancelar</button>
+    <button class="btn primary">${esc(submitLabel)}</button></div></form>`);
+  box.querySelector("[data-close]").onclick = closeModal;
+  const form = box.querySelector("form");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector(".primary"); btn.disabled = true;
+    try { await onSubmit(formData(form)); } catch (err) { toast(err.message, true); } finally { btn.disabled = false; }
+  };
+}
+
+function showSecret(title, text) {
+  const box = modal(`<h2>${esc(title)}</h2><p class="muted">Guárdala ahora: no se volverá a mostrar.</p>
+    <div class="secret">${esc(text)}</div><div class="row" style="margin-top:16px;justify-content:flex-end">
+    <button class="btn" data-copy>Copiar</button><button class="btn primary" data-close>Entendido</button></div>`);
+  box.querySelector("[data-close]").onclick = closeModal;
+  box.querySelector("[data-copy]").onclick = () => navigator.clipboard?.writeText(text).then(() => toast("Copiado"));
+}
+
+function confirmBox(text, onYes, danger = true) {
+  const box = modal(`<h2>¿Confirmar?</h2><p>${esc(text)}</p><div class="row" style="justify-content:flex-end">
+    <button class="btn" data-no>Cancelar</button><button class="btn ${danger ? "danger" : "primary"}" data-yes>Confirmar</button></div>`);
+  box.querySelector("[data-no]").onclick = closeModal;
+  box.querySelector("[data-yes]").onclick = async () => { closeModal(); try { await onYes(); } catch (e) { toast(e.message, true); } };
+}
+
+// ---------------- layout ----------------
+function shell(active, content) {
+  const link = (href, label) => `<a href="#${href}" class="${active === href ? "active" : ""}">${label}</a>`;
+  let nav = `<div class="sec">Cliente</div>${link("/", "Mis servidores")}${link("/account", "Mi cuenta")}`;
+  if (ME.is_admin) {
+    nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
+      ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
+  }
+  app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
+    <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
+    <main class="main">${content}</main></div>`;
+  $("#logout").onclick = async (e) => { e.preventDefault(); await api("POST", "/auth/logout"); ME = null; location.hash = "#/login"; };
+}
+
+// ---------------- vistas: autenticación ----------------
+function viewLogin() {
+  app.innerHTML = `<div class="login card"><div class="brand" style="color:var(--text);padding:0 0 14px"><span class="dot"></span>VMPanel</div>
+    <form><label>Email</label><input name="email" type="email" required autofocus><label>Contraseña</label>
+    <input name="password" type="password" required><button class="btn primary" style="width:100%;margin-top:18px;justify-content:center">Entrar</button></form></div>`;
+  $("form").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("POST", "/auth/login", formData(e.target)); ME = await api("GET", "/me"); location.hash = "#/"; }
+    catch (err) { toast(err.message, true); }
+  };
+}
+
+function viewAccount() {
+  shell("/account", `<h1>Mi cuenta</h1><div class="card" style="max-width:460px"><h2>Cambiar contraseña</h2><form>
+    <label>Contraseña actual</label><input type="password" name="current_password" required>
+    <label>Nueva contraseña (mín. 8)</label><input type="password" name="new_password" minlength="8" required>
+    <button class="btn primary" style="margin-top:16px">Guardar</button></form></div>`);
+  $("main form").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("POST", "/me/password", formData(e.target)); e.target.reset(); toast("Contraseña actualizada"); }
+    catch (err) { toast(err.message, true); }
+  };
+}
+
+// ---------------- vistas: servidores (cliente) ----------------
+function vmTable(vms, admin) {
+  if (!vms.length) return `<div class="empty">No hay servidores todavía.</div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Hostname</th><th>Estado</th><th>IP</th><th>SO</th><th>Recursos</th>
+    ${admin ? "<th>Nodo</th><th>Usuario</th>" : ""}<th></th></tr></thead><tbody>
+    ${vms.map((v) => `<tr><td><a href="#/vm/${v.id}"><b>${esc(v.hostname)}</b></a></td>
+      <td>${v.suspended ? badge("suspended") : badge(v.status, "live")}</td><td class="mono">${esc(v.ips.join(", ") || "—")}</td>
+      <td>${esc(v.os || "—")}</td><td class="muted">${v.vcpus} vCPU · ${fmtMB(v.ram_mb)} · ${v.disk_gb} GB</td>
+      ${admin ? `<td>${esc(v.node)}</td><td>${esc(v.user)}</td>` : ""}
+      <td style="text-align:right"><a class="btn sm" href="#/vm/${v.id}">Gestionar</a></td></tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+async function viewMyVMs() {
+  const vms = await api("GET", "/vms");
+  shell("/", `<h1>Mis servidores</h1><div class="card">${vmTable(vms, false)}</div>`);
+  if (vms.some((v) => ["creating", "reinstalling", "deleting"].includes(v.status))) timers.push(setTimeout(route, 4000));
+}
+
+async function viewVM(id) {
+  let vm = await api("GET", `/vms/${id}?sync=true`);
+  const templates = await api("GET", "/templates");
+  const busy = () => ["creating", "reinstalling", "deleting"].includes(vm.status);
+
+  const render = () => {
+    const locked = busy() || (vm.suspended && !ME.is_admin);
+    shell(ME.is_admin && vm.user_id !== ME.id ? "/admin/vms" : "/", `
+      <div class="row between"><h1>${esc(vm.hostname)} ${vm.suspended ? badge("suspended") : badge(vm.status, "live")}</h1>
+      <div class="row">
+        <button class="btn" data-act="start" ${locked || vm.status === "running" ? "disabled" : ""}>▶ Encender</button>
+        <button class="btn" data-act="reboot" ${locked ? "disabled" : ""}>↻ Reiniciar</button>
+        <button class="btn" data-act="shutdown" ${locked || vm.status !== "running" ? "disabled" : ""}>⏻ Apagar</button>
+        <button class="btn danger" data-act="stop" ${locked || vm.status !== "running" ? "disabled" : ""}>■ Forzar apagado</button>
+        <button class="btn primary" id="console" ${locked || vm.status !== "running" ? "disabled" : ""}>🖥 Consola VNC</button>
+      </div></div>
+      ${vm.suspended ? `<div class="card" style="border-color:var(--err)">Este servidor está suspendido. Contacta con soporte.</div>` : ""}
+      <div class="grid" id="stats">${["CPU", "RAM", "Disco (lectura / escritura)", "Red (RX / TX)"].map((k) => `<div class="stat"><div class="k">${k}</div><div class="v">—</div></div>`).join("")}</div>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+        <div class="card"><h2>Información</h2><div class="kv">
+          <div>IP</div><div class="mono">${esc(vm.ips.join(", ") || "—")}</div>
+          <div>Gateway</div><div class="mono">${esc(vm.gateway || "—")}</div>
+          <div>Sistema</div><div>${esc(vm.os || "—")}</div>
+          <div>Plan</div><div>${esc(vm.plan || "—")}</div>
+          <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
+          <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
+          <div>Usuario SSH</div><div class="mono">root</div>
+          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div>` : ""}
+        </div></div>
+        <div class="card"><h2>Reinstalar sistema operativo</h2>
+          <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
+          <label>Sistema operativo</label><select name="template_id" data-int>${templates.map((t) => `<option value="${t.id}" ${t.id === vm.template_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+          <label>Contraseña root (vacío = generar)</label><input name="password" type="password" minlength="8" autocomplete="new-password">
+          <label>Clave SSH pública (opcional)</label><textarea name="ssh_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
+          <button class="btn danger" style="margin-top:14px" ${locked ? "disabled" : ""}>Reinstalar</button></form>
+        </div>
+      </div>
+      ${ME.is_admin ? `<div class="card"><h2>Administración</h2><div class="row">
+        ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
+        <button class="btn danger" id="delete" ${vm.status === "deleting" ? "disabled" : ""}>Eliminar servidor</button></div></div>` : ""}
+      <div class="card"><h2>Tareas recientes</h2><div id="tasks" class="muted">Cargando…</div></div>`);
+
+    document.querySelectorAll("[data-act]").forEach((b) => (b.onclick = async () => {
+      const act = b.dataset.act;
+      const go = async () => { b.disabled = true; vm = await api("POST", `/vms/${id}/action`, { action: act }); toast("Acción enviada: " + act); render(); };
+      if (act === "stop") confirmBox("Forzar el apagado es como desenchufar el servidor.", go); else go().catch((e) => { toast(e.message, true); b.disabled = false; });
+    }));
+    $("#console").onclick = () => window.open(`/console/${id}`, `vnc${id}`, "width=1060,height=820");
+    $("#reinstall").onsubmit = (e) => {
+      e.preventDefault();
+      const data = formData(e.target);
+      confirmBox(`Se reinstalará ${vm.hostname} y se perderán todos los datos.`, async () => {
+        const r = await api("POST", `/vms/${id}/reinstall`, data);
+        showSecret("Contraseña root", r.password);
+        vm = await api("GET", `/vms/${id}`); render();
+      });
+    };
+    if (ME.is_admin) {
+      const s = $("#suspend"), u = $("#unsuspend");
+      if (s) s.onclick = () => confirmBox("El servidor se apagará y el cliente no podrá usarlo.", async () => { vm = await api("POST", `/admin/vms/${id}/suspend`); render(); });
+      if (u) u.onclick = async () => { vm = await api("POST", `/admin/vms/${id}/unsuspend`); render(); };
+      $("#delete").onclick = () => confirmBox(`Se eliminará ${vm.hostname} y su disco de forma permanente.`, async () => {
+        await api("DELETE", `/admin/vms/${id}`); toast("Eliminación en curso"); location.hash = "#/admin/vms";
+      });
+    }
+    loadTasks(); loadStats();
+  };
+
+  async function loadTasks() {
+    const tasks = await api("GET", `/vms/${id}/tasks`);
+    const el = $("#tasks"); if (!el) return;
+    el.innerHTML = tasks.length ? `<table><tbody>${tasks.map((t) => `<tr><td>${esc(t.action)}</td><td>${badge(t.status)}</td>
+      <td class="muted">${fmtDate(t.created_at)}</td><td class="muted">${esc(t.message)}</td></tr>`).join("")}</tbody></table>` : "Sin tareas.";
+  }
+
+  async function loadStats() {
+    const el = $("#stats"); if (!el) return;
+    let s;
+    try { s = await api("GET", `/vms/${id}/stats`); } catch { s = {}; }
+    if (!$("#stats")) return;
+    const cards = el.querySelectorAll(".stat .v");
+    if (s.state !== "running") { cards.forEach((c) => (c.textContent = "—")); return; }
+    const ramPct = s.ram_used_mb != null && s.ram_total_mb ? (s.ram_used_mb / s.ram_total_mb) * 100 : null;
+    cards[0].innerHTML = `${s.cpu_percent}%<div class="bar"><i style="width:${Math.min(100, s.cpu_percent)}%"></i></div>`;
+    cards[1].innerHTML = ramPct == null ? "—" : `${fmtMB(s.ram_used_mb)}<div class="bar"><i style="width:${ramPct.toFixed(0)}%"></i></div>`;
+    cards[2].innerHTML = `<span style="font-size:17px">${fmtBytes(s.disk_read_bytes)} / ${fmtBytes(s.disk_write_bytes)}</span>`;
+    cards[3].innerHTML = `<span style="font-size:17px">${fmtBytes(s.net_rx_bytes)} / ${fmtBytes(s.net_tx_bytes)}</span>`;
+  }
+
+  render();
+  // refresco periódico: estado mientras está ocupada, estadísticas siempre
+  timers.push(setInterval(async () => {
+    if (busy()) {
+      try { vm = await api("GET", `/vms/${id}`); } catch { return; }
+      if (!busy()) render(); else loadTasks();
+    } else loadStats();
+  }, 5000));
+}
+
+// ---------------- vistas: administración ----------------
+async function viewAdmin() {
+  const [o, nodes] = await Promise.all([api("GET", "/admin/overview"), api("GET", "/admin/nodes")]);
+  const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+  shell("/admin", `<h1>Resumen</h1><div class="grid">${stat("Servidores", `${o.vms_running} / ${o.vms}`)}${stat("Nodos", o.nodes)}
+    ${stat("Usuarios", o.users)}${stat("IPs libres", `${o.ips_free} / ${o.ips_total}`)}${stat("Tareas fallidas", o.tasks_failed)}</div>
+    <div class="card"><h2>Nodos</h2>${nodesTable(nodes, false)}</div>`);
+  checkHealth(nodes);
+}
+
+function nodesTable(nodes, actions) {
+  if (!nodes.length) return `<div class="empty">Sin nodos. Añade uno en «Nodos».</div>`;
+  const pct = (u, l) => (l ? `${u} / ${l} <div class="bar"><i style="width:${Math.min(100, (u / l) * 100)}%"></i></div>` : `${u}`);
+  return `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Estado</th><th>VMs</th><th>vCPU</th><th>RAM (MB)</th><th>Disco (GB)</th>${actions ? "<th></th>" : ""}</tr></thead><tbody>
+    ${nodes.map((n) => `<tr><td><b>${esc(n.name)}</b><div class="muted mono" style="font-size:12px">${esc(n.api_url)}</div></td>
+      <td id="health-${n.id}"><span class="badge">comprobando…</span></td><td>${n.usage.vms}</td>
+      <td>${pct(n.usage.vcpus, n.cpu_limit)}</td><td>${pct(n.usage.ram_mb, n.ram_limit_mb)}</td><td>${pct(n.usage.disk_gb, n.disk_limit_gb)}</td>
+      ${actions ? `<td style="text-align:right;white-space:nowrap"><button class="btn sm" data-edit="${n.id}">Editar</button> <button class="btn sm danger" data-del="${n.id}">Borrar</button></td>` : ""}</tr>`).join("")}
+    </tbody></table></div>`;
+}
+
+function checkHealth(nodes) {
+  nodes.forEach(async (n) => {
+    const h = await api("GET", `/admin/nodes/${n.id}/health`).catch((e) => ({ online: false, error: e.message }));
+    const el = $(`#health-${n.id}`); if (!el) return;
+    el.innerHTML = h.online
+      ? `${badge("running", "live", "online")} <span class="muted" style="font-size:12px">${h.cpus} CPU · ${fmtMB(h.ram_free_mb)} libres · ${h.disk_free_gb} GB libres</span>`
+      : `<span class="badge error" title="${esc(h.error)}">offline</span>`;
+  });
+}
+
+async function viewAdminVMs() {
+  const vms = await api("GET", "/vms?all=true");
+  shell("/admin/vms", `<div class="row between"><h1>Servidores virtuales</h1><button class="btn primary" id="new">+ Crear servidor</button></div>
+    <div class="card">${vmTable(vms, true)}</div>`);
+  $("#new").onclick = async () => {
+    const o = await api("GET", "/admin/options");
+    if (!o.plans.length || !o.templates.length || !o.nodes.length) return toast("Primero crea al menos un nodo, un plan y una plantilla", true);
+    formModal("Crear servidor", [
+      { name: "hostname", label: "Hostname", required: true, placeholder: "srv1.ejemplo.com" },
+      { name: "user_id", label: "Cliente", int: true, options: o.users.map((u) => ({ value: u.id, label: u.email })) },
+      { name: "plan_id", label: "Plan", int: true, options: o.plans.map((p) => ({ value: p.id, label: `${p.name} (${p.vcpus} vCPU, ${fmtMB(p.ram_mb)}, ${p.disk_gb} GB)` })) },
+      { name: "template_id", label: "Sistema operativo", int: true, options: o.templates.map((t) => ({ value: t.id, label: t.name })) },
+      { name: "node_id", label: "Nodo", int: true, options: [{ value: "", label: "Automático (más libre)" }, ...o.nodes.map((n) => ({ value: n.id, label: n.name }))] },
+      { name: "password", label: "Contraseña root (vacío = generar)", type: "password" },
+      { name: "ssh_key", label: "Clave SSH pública (opcional)", type: "textarea" },
+      { name: "assign_ip", label: "Asignar IP del pool", type: "checkbox", value: true },
+    ], null, async (d) => {
+      const r = await api("POST", "/admin/vms", d);
+      closeModal(); showSecret(`Contraseña root de ${r.vm.hostname}`, r.password); route();
+    }, "Crear");
+  };
+  if (vms.some((v) => ["creating", "reinstalling", "deleting"].includes(v.status))) timers.push(setTimeout(() => { if ($("#modal").classList.contains("hidden")) route(); }, 4000));
+}
+
+// CRUD genérico para nodos/planes/plantillas/usuarios
+async function viewCrud({ path, title, endpoint, columns, fields, extra }) {
+  const items = await api("GET", endpoint);
+  shell(path, `<div class="row between"><h1>${title}</h1><button class="btn primary" id="new">+ Añadir</button></div>
+    <div class="card">${extra?.table ? extra.table(items) : items.length ? `<div class="table-wrap"><table><thead><tr>${columns.map((c) => `<th>${c[1]}</th>`).join("")}<th></th></tr></thead><tbody>
+    ${items.map((it) => `<tr>${columns.map((c) => `<td>${c[2] ? c[2](it[c[0]], it) : esc(it[c[0]])}</td>`).join("")}
+    <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-edit="${it.id}">Editar</button> <button class="btn sm danger" data-del="${it.id}">Borrar</button></td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Vacío.</div>`}</div>${extra?.below || ""}`);
+  const flds = fields();
+  $("#new").onclick = () => formModal(`Añadir — ${title}`, flds(null), null, async (d) => { await api("POST", endpoint, d); closeModal(); toast("Creado"); route(); });
+  document.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => {
+    const it = items.find((x) => x.id === Number(b.dataset.edit));
+    formModal(`Editar — ${title}`, flds(it), it, async (d) => { await api("PUT", `${endpoint}/${it.id}`, d); closeModal(); toast("Guardado"); route(); });
+  }));
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Eliminar este elemento?", async () => {
+    await api("DELETE", `${endpoint}/${b.dataset.del}`); toast("Eliminado"); route();
+  })));
+  extra?.after?.(items);
+}
+
+const viewNodes = () => viewCrud({
+  path: "/admin/nodes", title: "Nodos", endpoint: "/admin/nodes",
+  extra: { table: (items) => nodesTable(items, true), after: checkHealth,
+    below: `<div class="card muted">Instala el agente en cada servidor Ubuntu con <span class="mono">scripts/install-agent.sh</span>; te mostrará la URL y el token.</div>` },
+  fields: () => (it) => [
+    { name: "name", label: "Nombre", required: true },
+    { name: "api_url", label: "URL del agente", required: true, placeholder: "https://10.0.0.2:8443" },
+    { name: "api_token", label: it ? "Token del agente (reintroducir)" : "Token del agente", required: true, type: "password" },
+    { name: "bridge", label: "Bridge de red", value: "br0" },
+    { name: "tls_cert", label: "Certificado TLS del agente (PEM, lo muestra install-agent.sh)", type: "textarea", full: true, placeholder: "-----BEGIN CERTIFICATE-----" },
+    { name: "cpu_limit", label: "Límite vCPU (0 = sin límite)", type: "number", value: 0 },
+    { name: "ram_limit_mb", label: "Límite RAM MB (0 = sin límite)", type: "number", value: 0 },
+    { name: "disk_limit_gb", label: "Límite disco GB (0 = sin límite)", type: "number", value: 0 },
+    { name: "enabled", label: "Habilitado para nuevas VMs", type: "checkbox", value: true },
+  ],
+});
+
+const viewPlans = () => viewCrud({
+  path: "/admin/plans", title: "Planes", endpoint: "/admin/plans",
+  columns: [["name", "Nombre"], ["vcpus", "vCPU"], ["ram_mb", "RAM", fmtMB], ["disk_gb", "Disco", (v) => v + " GB"],
+    ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")]],
+  fields: () => () => [
+    { name: "name", label: "Nombre", required: true }, { name: "vcpus", label: "vCPU", type: "number", value: 1 },
+    { name: "ram_mb", label: "RAM (MB)", type: "number", value: 1024 }, { name: "disk_gb", label: "Disco (GB)", type: "number", value: 20 },
+    { name: "net_speed_mbps", label: "Velocidad red Mbit/s (0 = sin límite)", type: "number", value: 0 },
+    { name: "cpu_percent", label: "Límite CPU % (0 = sin límite)", type: "number", value: 0 },
+    { name: "bandwidth_gb", label: "Transferencia mensual GB (informativo)", type: "number", value: 0 },
+  ],
+});
+
+const viewTemplates = () => viewCrud({
+  path: "/admin/templates", title: "Plantillas de SO", endpoint: "/admin/templates",
+  columns: [["name", "Nombre"], ["filename", "Archivo en el nodo", (v) => `<span class="mono">${esc(v)}</span>`], ["enabled", "Activa", (v) => (v ? "Sí" : "No")]],
+  extra: { below: `<div class="card muted">Las imágenes cloud (.img / .qcow2) deben existir en <span class="mono">/var/lib/vmpanel/templates/</span> de cada nodo.
+    Descárgalas con <span class="mono">scripts/download-templates.sh</span>.</div>` },
+  fields: () => (it) => [
+    { name: "name", label: "Nombre visible", required: true, placeholder: "Ubuntu 24.04 LTS" },
+    { name: "filename", label: "Archivo", required: true, placeholder: "ubuntu-24.04.img" },
+    { name: "enabled", label: "Activa", type: "checkbox", value: true },
+  ],
+});
+
+const viewUsers = () => viewCrud({
+  path: "/admin/users", title: "Usuarios", endpoint: "/admin/users",
+  columns: [["email", "Email"], ["is_admin", "Rol", (v) => (v ? badge("admin") : "cliente")], ["vms", "VMs", (v, it) => `${v} / ${it.max_vms}`]],
+  fields: () => (it) => [
+    { name: "email", label: "Email", required: true, type: "email" },
+    { name: "password", label: it ? "Nueva contraseña (vacío = no cambiar)" : "Contraseña", type: "password" },
+    { name: "max_vms", label: "Máximo de VMs", type: "number", value: 5 },
+    { name: "is_admin", label: "Administrador", type: "checkbox" },
+  ],
+});
+
+async function viewIPs() {
+  const [pools, nodes] = await Promise.all([api("GET", "/admin/ippools"), api("GET", "/admin/nodes")]);
+  const nodeName = (id) => (id ? nodes.find((n) => n.id === id)?.name || id : "Todos");
+  shell("/admin/ips", `<div class="row between"><h1>Pools de IP</h1><button class="btn primary" id="new">+ Añadir pool</button></div>
+    <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Gateway</th><th>Uso</th><th></th></tr></thead><tbody>
+    ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td>${esc(nodeName(p.node_id))}</td><td class="mono">${esc(p.gateway)}/${p.prefix}</td>
+      <td>${p.used} / ${p.total}<div class="bar"><i style="width:${p.total ? (p.used / p.total) * 100 : 0}%"></i></div></td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-ips="${p.id}">Ver IPs</button> <button class="btn sm danger" data-del="${p.id}">Borrar</button></td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Sin pools.</div>`}</div><div id="iplist"></div>`);
+  $("#new").onclick = () => formModal("Nuevo pool de IP", [
+    { name: "name", label: "Nombre", required: true },
+    { name: "node_id", label: "Nodo", int: true, options: [{ value: "", label: "Todos los nodos" }, ...nodes.map((n) => ({ value: n.id, label: n.name }))] },
+    { name: "first_ip", label: "Primera IP", required: true, placeholder: "203.0.113.10" },
+    { name: "last_ip", label: "Última IP", required: true, placeholder: "203.0.113.50" },
+    { name: "gateway", label: "Gateway", required: true, placeholder: "203.0.113.1" },
+    { name: "prefix", label: "Prefijo (máscara)", type: "number", value: 24 },
+    { name: "dns", label: "DNS (separados por coma)", value: "1.1.1.1,8.8.8.8", full: true },
+  ], null, async (d) => { await api("POST", "/admin/ippools", d); closeModal(); toast("Pool creado"); route(); });
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Eliminar el pool y sus IPs?", async () => { await api("DELETE", `/admin/ippools/${b.dataset.del}`); route(); })));
+  document.querySelectorAll("[data-ips]").forEach((b) => (b.onclick = async () => {
+    const ips = await api("GET", `/admin/ippools/${b.dataset.ips}/ips`);
+    $("#iplist").innerHTML = `<div class="card"><h2>IPs</h2><div class="table-wrap"><table><tbody>${ips.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
+      <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : `<span class="muted">libre</span>`}</td></tr>`).join("")}</tbody></table></div></div>`;
+  }));
+}
+
+async function viewTasks() {
+  const tasks = await api("GET", "/admin/tasks");
+  shell("/admin/tasks", `<h1>Tareas</h1><div class="card">${tasks.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Acción</th><th>VM</th><th>Estado</th><th>Fecha</th><th>Mensaje</th></tr></thead><tbody>
+    ${tasks.map((t) => `<tr><td>${t.id}</td><td>${esc(t.action)}</td><td>${t.vm_id ? `<a href="#/vm/${t.vm_id}">#${t.vm_id}</a>` : "—"}</td>
+      <td>${badge(t.status)}</td><td class="muted">${fmtDate(t.created_at)}</td><td class="muted">${esc(t.message)}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Sin tareas.</div>`}</div>`);
+  if (tasks.some((t) => ["pending", "running"].includes(t.status))) timers.push(setTimeout(route, 4000));
+}
+
+// ---------------- router ----------------
+async function route() {
+  timers.forEach((t) => { clearTimeout(t); clearInterval(t); }); timers = [];
+  const h = location.hash.slice(1) || "/";
+  if (h === "/login") return viewLogin();
+  if (!ME) {
+    try { ME = await api("GET", "/me"); } catch { return; }
+  }
+  const adminOnly = h.startsWith("/admin");
+  if (adminOnly && !ME.is_admin) { location.hash = "#/"; return; }
+  try {
+    let m;
+    if (h === "/") await viewMyVMs();
+    else if ((m = h.match(/^\/vm\/(\d+)$/))) await viewVM(Number(m[1]));
+    else if (h === "/account") viewAccount();
+    else if (h === "/admin") await viewAdmin();
+    else if (h === "/admin/vms") await viewAdminVMs();
+    else if (h === "/admin/nodes") await viewNodes();
+    else if (h === "/admin/plans") await viewPlans();
+    else if (h === "/admin/templates") await viewTemplates();
+    else if (h === "/admin/ips") await viewIPs();
+    else if (h === "/admin/users") await viewUsers();
+    else if (h === "/admin/tasks") await viewTasks();
+    else location.hash = "#/";
+  } catch (e) { if (ME) toast(e.message, true); }
+}
+
+window.addEventListener("hashchange", route);
+route();
