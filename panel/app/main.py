@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 import secrets
@@ -16,11 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, config, tasks, traffic
+from . import agent_client, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
-from .models import VM, Backup, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot, Task, TrafficDaily, User
-from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, PlanIn, SnapshotCreate, TemplateIn,
-                      UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
+from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot,
+                     Task, TrafficDaily, User)
+from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
+                      StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
 
@@ -85,9 +87,19 @@ def snap_out(s: Snapshot):
             "with_memory": s.with_memory, "created_at": iso(s.created_at)}
 
 
-def backup_out(b: Backup, admin=False):
+def backup_out(b: Backup, admin=False, internal=None):
+    """admin: añade datos de la VM. internal: muestra nombres de destinos y errores técnicos (solo admins)."""
+    internal = admin if internal is None else internal
+    where = []
+    if b.local and b.status != "failed":
+        where.append("nodo")
+    if b.remote_key:
+        where.append((b.storage.name if b.storage else "remoto") if internal else "copia externa")
     d = {"id": b.id, "kind": b.kind, "status": b.status, "size_bytes": b.size_bytes, "os": b.os_name,
-         "message": b.message, "created_at": iso(b.created_at), "finished_at": iso(b.finished_at)}
+         "location": " + ".join(where),
+         "message": b.message if internal else
+         ("No se pudo completar. Inténtalo de nuevo o contacta con soporte." if b.status == "failed" else ""),
+         "created_at": iso(b.created_at), "finished_at": iso(b.finished_at)}
     if admin:
         d.update(vm_id=b.vm_id, hostname=b.vm.hostname, node=b.vm.node.name)
     return d
@@ -99,7 +111,7 @@ def row(obj, *fields):
 
 NODE_F = ("id", "name", "api_url", "bridge", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb", "disk_limit_gb")
 PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
-          "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps")
+          "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps", "backup_storage_id")
 TPL_F = ("id", "name", "filename", "enabled")
 
 
@@ -136,7 +148,14 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user: User = Depends(current_user)):
-    return {"id": user.id, "email": user.email, "is_admin": user.is_admin}
+    return {"id": user.id, "email": user.email, "is_admin": user.is_admin, "notify_email": user.notify_email}
+
+
+@app.post("/api/me/notifications")
+def my_notifications(body: NotifyPrefs, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    user.notify_email = body.notify_email
+    db.commit()
+    return {"notify_email": user.notify_email}
 
 
 @app.post("/api/me/password")
@@ -329,12 +348,13 @@ def delete_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user)
 @app.get("/api/vms/{vm_id}/backups")
 def list_backups(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
-    return {"items": [backup_out(b) for b in vm.backups], "max": plan_limit(vm, "max_backups"),
+    return {"items": [backup_out(b, internal=user.is_admin) for b in vm.backups], "max": plan_limit(vm, "max_backups"),
             "auto_keep": plan_limit(vm, "auto_backups_keep"), "auto_hour": config.BACKUP_HOUR}
 
 
 def queue_backup(db, vm: VM, user: User | None, kind: str) -> tuple[Backup, Task]:
-    b = Backup(vm_id=vm.id, kind=kind, status="pending", os_name=vm.template.name if vm.template else "")
+    b = Backup(vm_id=vm.id, kind=kind, status="pending", os_name=vm.template.name if vm.template else "",
+               storage_id=vm.plan.backup_storage_id if vm.plan else None)
     db.add(b)
     db.commit()
     t = Task(vm_id=vm.id, user_id=user.id if user else None, action="backup" if kind == "manual" else "auto-backup")
@@ -866,6 +886,130 @@ def admin_run_auto_backups():
     return {"ok": True}
 
 
+# ---- destinos remotos de backups ----
+STORAGE_FIELDS = {"s3": ("endpoint", "region", "bucket", "access_key", "secret_key", "path_style"),
+                  "sftp": ("host", "port", "username", "password", "private_key", "host_fingerprint")}
+STORAGE_SECRETS = ("secret_key", "password", "private_key")
+
+
+def storage_out(s: BackupStorage, db) -> dict:
+    cfg = json.loads(s.config or "{}")
+    for k in STORAGE_SECRETS:
+        cfg["has_" + k] = bool(cfg.get(k))
+        cfg.pop(k, None)
+    used = db.scalar(select(func.count()).select_from(Backup).where(Backup.storage_id == s.id, Backup.remote_key != ""))
+    plans = [p.name for p in db.scalars(select(Plan).where(Plan.backup_storage_id == s.id))]
+    return {"id": s.id, "name": s.name, "kind": s.kind, "keep_local": s.keep_local, "backups": used,
+            "plans": plans, **cfg}
+
+
+def storage_config(body: StorageIn, old: dict | None = None) -> str:
+    cfg = {"prefix": body.prefix}
+    for k in STORAGE_FIELDS[body.kind]:
+        v = getattr(body, k)
+        if k in STORAGE_SECRETS and not v and old:
+            v = old.get(k)  # vacío = conservar el secreto guardado
+        cfg[k] = v
+    if body.kind == "s3" and not (cfg.get("bucket") and cfg.get("access_key") and cfg.get("secret_key")):
+        raise HTTPException(400, "S3 requiere bucket, access key y secret key")
+    if body.kind == "sftp" and not (cfg.get("host") and cfg.get("username")
+                                    and (cfg.get("password") or cfg.get("private_key"))):
+        raise HTTPException(400, "SFTP requiere host, usuario y contraseña o clave privada")
+    return json.dumps(cfg)
+
+
+@app.get("/api/admin/storages", dependencies=admin)
+def list_storages(db: Session = Depends(get_db)):
+    return [storage_out(s, db) for s in db.scalars(select(BackupStorage).order_by(BackupStorage.id))]
+
+
+@app.post("/api/admin/storages", dependencies=admin)
+def create_storage(body: StorageIn, db: Session = Depends(get_db)):
+    s = BackupStorage(name=body.name, kind=body.kind, keep_local=body.keep_local, config=storage_config(body))
+    db.add(s)
+    db.commit()
+    return storage_out(s, db)
+
+
+@app.put("/api/admin/storages/{sid}", dependencies=admin)
+def update_storage(sid: int, body: StorageIn, db: Session = Depends(get_db)):
+    s = get_or_404(db, BackupStorage, sid)
+    if body.kind != s.kind:
+        raise HTTPException(400, "no se puede cambiar el tipo de un destino; crea uno nuevo")
+    s.name, s.keep_local = body.name, body.keep_local
+    s.config = storage_config(body, json.loads(s.config or "{}"))
+    db.commit()
+    return storage_out(s, db)
+
+
+@app.delete("/api/admin/storages/{sid}", dependencies=admin)
+def delete_storage(sid: int, db: Session = Depends(get_db)):
+    s = get_or_404(db, BackupStorage, sid)
+    out = storage_out(s, db)
+    if out["backups"] or out["plans"]:
+        raise HTTPException(409, "el destino tiene backups o lo usan planes")
+    for b in db.scalars(select(Backup).where(Backup.storage_id == sid)):
+        b.storage_id = None  # backups locales o fallidos que apuntaban aquí
+    db.delete(s)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/storages/{sid}/test", dependencies=admin)
+def test_storage(sid: int, db: Session = Depends(get_db)):
+    """Prueba el destino desde cada nodo habilitado (son los nodos los que suben los backups)."""
+    s = get_or_404(db, BackupStorage, sid)
+    results = []
+    for n in db.scalars(select(Node).where(Node.enabled)):
+        try:
+            r = agent_client.call(n, "POST", "/storage/test", tasks.storage_spec(s), timeout=60)
+            results.append({"node": n.name, "ok": True, "fingerprint": r.get("fingerprint")})
+        except agent_client.AgentError as e:
+            results.append({"node": n.name, "ok": False, "error": str(e)})
+    if not results:
+        raise HTTPException(409, "no hay nodos habilitados desde los que probar")
+    return results
+
+
+# ---- ajustes y emails ----
+@app.get("/api/admin/settings", dependencies=admin)
+def get_settings_api(db: Session = Depends(get_db)):
+    return {**notify.public_settings(db), "events": notify.EVENTS}
+
+
+@app.put("/api/admin/settings", dependencies=admin)
+def put_settings_api(body: SettingsIn, db: Session = Depends(get_db)):
+    values = {k: (str(v).lower() if isinstance(v, bool) else v) for k, v in body.model_dump().items()}
+    notify.save_settings(db, values)
+    return notify.public_settings(db)
+
+
+@app.post("/api/admin/settings/test-email", dependencies=admin)
+def test_email(body: TestEmail, db: Session = Depends(get_db)):
+    try:
+        notify.send_test(db, body.to)
+    except Exception as e:  # noqa: BLE001 - se muestra el error SMTP tal cual
+        raise HTTPException(400, f"no se pudo enviar: {e}")
+    return {"ok": True}
+
+
+@app.get("/api/admin/emails", dependencies=admin)
+def list_emails(db: Session = Depends(get_db)):
+    rows = db.scalars(select(EmailOutbox).order_by(EmailOutbox.id.desc()).limit(100))
+    return [{"id": m.id, "to": m.to_addr, "subject": m.subject, "event": m.event, "status": m.status,
+             "attempts": m.attempts, "error": m.error, "created_at": iso(m.created_at), "sent_at": iso(m.sent_at)}
+            for m in rows]
+
+
+@app.post("/api/admin/emails/{mid}/retry", dependencies=admin)
+def retry_email(mid: int, db: Session = Depends(get_db)):
+    m = get_or_404(db, EmailOutbox, mid)
+    m.status, m.attempts, m.error = "pending", 0, ""
+    db.commit()
+    notify._wake.set()
+    return {"ok": True}
+
+
 @app.get("/api/admin/tasks", dependencies=admin)
 def admin_tasks(db: Session = Depends(get_db)):
     return [task_out(t) for t in db.scalars(select(Task).order_by(Task.id.desc()).limit(100))]
@@ -927,6 +1071,8 @@ def auto_backup_loop():
 
 if config.TRAFFIC_INTERVAL > 0:
     traffic.start()
+
+notify.start()
 
 if config.BACKUP_SCHEDULER:
     threading.Thread(target=auto_backup_loop, daemon=True, name="auto-backups").start()

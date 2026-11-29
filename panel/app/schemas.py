@@ -40,6 +40,7 @@ class PlanIn(BaseModel):
     auto_backups_keep: int = Field(default=0, ge=0, le=60)
     overage_action: str = Field(default="throttle", pattern=r"^(none|throttle|suspend)$")
     throttle_mbps: int = Field(default=1, ge=1, le=10000)
+    backup_storage_id: Optional[int] = None
 
 
 class TemplateIn(BaseModel):
@@ -84,6 +85,51 @@ class VMReinstall(BaseModel):
     template_id: int
     password: Optional[str] = Field(default=None, min_length=8)
     ssh_key: Optional[str] = None
+
+
+class StorageIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    kind: str = Field(pattern=r"^(s3|sftp)$")
+    keep_local: bool = True
+    prefix: str = Field(default="", max_length=200, pattern=r"^[A-Za-z0-9._/-]*$")
+    # S3
+    endpoint: Optional[str] = Field(default=None, pattern=r"^(https?://.+)?$")
+    region: Optional[str] = None
+    bucket: Optional[str] = None
+    access_key: Optional[str] = None
+    secret_key: Optional[str] = None
+    path_style: bool = False
+    # SFTP
+    host: Optional[str] = None
+    port: int = Field(default=22, ge=1, le=65535)
+    username: Optional[str] = None
+    password: Optional[str] = None
+    private_key: Optional[str] = None
+    host_fingerprint: Optional[str] = None
+
+
+class SettingsIn(BaseModel):
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_security: str = Field(default="starttls", pattern=r"^(starttls|ssl|none)$")
+    smtp_user: str = ""
+    smtp_password: str = ""
+    mail_from: str = ""
+    mail_from_name: str = "VMPanel"
+    panel_url: str = Field(default="", pattern=r"^(https?://\S+)?$")
+    admin_emails: str = ""
+    notify_traffic_80: bool = True
+    notify_traffic_100: bool = True
+    notify_backup_failed: bool = True
+    notify_node_offline: bool = True
+
+
+class TestEmail(BaseModel):
+    to: str = Field(pattern=r"^[^@\s]+@[^@\s]+$")
+
+
+class NotifyPrefs(BaseModel):
+    notify_email: bool
 
 
 class SnapshotCreate(BaseModel):

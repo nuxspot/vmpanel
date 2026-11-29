@@ -27,6 +27,8 @@ en el navegador.
 - Creación de VMs con elección automática del nodo más libre.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
 - Backups automáticos diarios por plan con rotación, y vista global de backups y espacio ocupado.
+- Backups remotos en S3 (Amazon, Backblaze B2, Wasabi, Cloudflare R2, MinIO…) o SFTP, asignados por plan.
+- Avisos por email: tráfico al 80 % y al 100 %, backups fallidos y nodos caídos o recuperados.
 - Contador de tráfico mensual con límite por plan: reduce la velocidad o suspende al superarlo, y lo
   levanta solo el día 1. Incluye puesta a cero y excepción por VM.
 
@@ -38,6 +40,7 @@ en el navegador.
 - **Snapshots**: puntos de restauración rápidos para volver atrás en segundos.
 - **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
 - **Tráfico**: consumo del mes con gráfico diario, historial de 6 meses y avisos al 80 % y al 100 %.
+- **Avisos por email**, que cada cliente puede desactivar en «Mi cuenta».
 - Cambio de contraseña de la cuenta.
 
 **Seguridad**
@@ -108,6 +111,40 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 - El panel ejecuta los backups automáticos en su propio proceso. Ejecútalo con **un solo worker** de uvicorn
   (así lo deja `install-panel.sh`); con varios workers la ronda se lanzaría varias veces.
 
+## Backups remotos
+
+En **Admin → Destinos de backup** se añaden destinos **S3 / compatibles** (endpoint, bucket, claves, prefijo)
+o **SFTP** (host, usuario, contraseña o clave privada, ruta). Después se asigna un destino a cada plan.
+
+- Cada nodo sube el backup directamente al destino al terminarlo, así que el destino debe ser accesible desde
+  los nodos. El botón **Probar** comprueba la escritura, la lectura y el borrado desde cada nodo.
+- Con **Conservar también la copia en el nodo**, el backup queda en ambos sitios y la restauración es más rápida.
+  Sin esa opción, solo queda en remoto y el nodo lo descarga al restaurar.
+- Si la subida falla, el backup se conserva en el nodo, se marca con el motivo y se avisa por email a los
+  administradores.
+- Al borrar un backup o una VM se borran también las copias remotas. La rotación de los backups automáticos
+  también se aplica en remoto.
+- **SFTP:** fija la **huella del servidor** con «Probar» → «Fijar esta huella». Así el nodo se niega a enviar
+  backups a un servidor que se haga pasar por el tuyo.
+- **Credenciales:** se guardan en la base de datos del panel y nunca se devuelven al navegador. Viajan al
+  agente cifradas por TLS en cada operación; el agente no las guarda. Usa credenciales con permisos solo sobre
+  ese bucket o esa ruta.
+
+## Avisos por email
+
+En **Admin → Ajustes** se configura el SMTP (servidor, puerto, STARTTLS o SSL, usuario y remitente), la URL del
+panel para los enlaces y los emails de administración. Desde ahí se envía un email de prueba y se ve el
+registro de envíos. Los emails fallidos se reintentan y se pueden volver a enviar a mano.
+
+| Aviso | Destinatario | Cuándo |
+|---|---|---|
+| Tráfico al 80 % | Cliente | Una vez al mes por VM |
+| Tráfico superado | Cliente (+ admins si se suspende) | Una vez al mes por VM, con la acción aplicada |
+| Backup fallido | Admins (+ cliente si era un backup manual suyo) | Cada fallo, o cuando falla solo la subida remota |
+| Nodo caído / recuperado | Admins | Tras dos lecturas fallidas seguidas, y al volver |
+
+Cada aviso se puede desactivar globalmente, y cada cliente puede desactivar los suyos en «Mi cuenta».
+
 ## Contador de tráfico mensual
 
 - **Cómo se mide.** Cada minuto el agente lee los contadores de la interfaz de red de cada VM en el host. Los acumula
@@ -168,10 +205,12 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] Cola de tareas persistente (Celery/RQ). Ahora las tareas corren en hilos: si el panel se reinicia
       durante una creación, la tarea se marca como fallida y la VM queda en `error` (se puede reinstalar).
 - [x] Snapshots y backups (manuales y automáticos con rotación).
-- [ ] Backups remotos (S3/SFTP), backups incrementales y descarga de backups por el cliente.
+- [x] Backups remotos (S3 / SFTP).
+- [x] Avisos por email.
+- [ ] Backups incrementales y descarga de backups por el cliente.
 - [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
-- [ ] Ciclo de facturación por VM (ahora es el mes natural) y avisos por email.
+- [ ] Ciclo de facturación por VM (ahora es el mes natural).
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

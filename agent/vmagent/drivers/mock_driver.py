@@ -2,11 +2,12 @@
 import json
 import os
 import random
+import shutil
 import threading
 import time
 
 from .. import config
-from .base import DriverError, VMSpec, check_snap_name
+from .base import DriverError, VMSpec, backup_path, check_snap_name
 
 _lock = threading.Lock()
 STATE_FILE = os.environ.get("VMAGENT_MOCK_STATE", "/tmp/vmagent-mock.json")
@@ -42,15 +43,8 @@ class MockDriver:
             self._save(d)
 
     def reinstall(self, spec: VMSpec):
-        with _lock:
-            d = self._load()
-            backups = d.get(spec.uuid, {}).get("backups", {})
-        self.delete(spec.uuid)
+        self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
-        with _lock:
-            d = self._load()
-            d[spec.uuid]["backups"] = backups  # los backups sobreviven a la reinstalación
-            self._save(d)
 
     def action(self, uuid, action):
         with _lock:
@@ -65,6 +59,8 @@ class MockDriver:
             self._save(d)
 
     def delete(self, uuid, purge_backups=True):
+        if purge_backups:
+            shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
         with _lock:
             d = self._load()
             d.pop(uuid, None)
@@ -131,31 +127,35 @@ class MockDriver:
     def backup_create(self, uuid, backup_id):
         if os.environ.get("VMAGENT_MOCK_BACKUP_FAIL"):
             raise DriverError("fallo simulado de backup")
-        time.sleep(3)
-        size = random.randint(400, 2500) * 1024**2
+        time.sleep(2)
         with _lock:
-            d = self._load()
-            self._vm(d, uuid).setdefault("backups", {})[str(backup_id)] = size
-            self._save(d)
-        return {"size_bytes": size}
+            self._vm(self._load(), uuid)
+        # archivo real (pequeño) para poder probar la subida/descarga remota
+        path = backup_path(uuid, backup_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(uuid.encode() + os.urandom(256 * 1024))
+        return {"size_bytes": os.path.getsize(path)}
 
-    def backup_restore(self, uuid, backup_id, disk_gb):
-        time.sleep(3)
+    def backup_restore(self, uuid, backup_id, disk_gb, src=None):
+        src = src or backup_path(uuid, backup_id)
+        if not os.path.isfile(src):
+            raise DriverError("el archivo de backup no existe en el nodo")
+        with open(src, "rb") as f:
+            if not f.read(36) == uuid.encode():
+                raise DriverError("el backup no corresponde a esta VM")
+        time.sleep(2)
         with _lock:
             d = self._load()
             v = self._vm(d, uuid)
-            if str(backup_id) not in v.get("backups", {}):
-                raise DriverError("el archivo de backup no existe en el nodo")
             v["snapshots"] = {}
             v["state"] = "running"
             self._save(d)
 
     def backup_delete(self, uuid, backup_id):
-        with _lock:
-            d = self._load()
-            if uuid in d:
-                d[uuid].get("backups", {}).pop(str(backup_id), None)
-                self._save(d)
+        p = backup_path(uuid, backup_id)
+        if os.path.exists(p):
+            os.remove(p)
 
     # ---- tráfico simulado ----
     def raw_traffic(self, only_uuid=None):

@@ -1,6 +1,7 @@
 """API del agente de nodo. Solo debe ser accesible por el panel (firewall + TLS + token)."""
 import asyncio
 import hmac
+import os
 import re
 import threading
 import time
@@ -13,7 +14,9 @@ from pydantic import BaseModel, Field
 
 from . import config
 from .drivers import get_driver
-from .drivers.base import BusyError, DriverError, VMSpec, vm_lock
+from . import remote
+from .drivers.base import BusyError, DriverError, VMSpec, backup_path, vm_lock
+from .remote import StorageSpec
 from .traffic import TrafficCounter
 
 app = FastAPI(title="VMPanel Agent", docs_url=None, redoc_url=None)
@@ -163,6 +166,18 @@ class SnapshotIn(BaseModel):
 
 class RestoreIn(BaseModel):
     disk_gb: int = Field(ge=1)
+    storage: Optional[StorageSpec] = None   # si el archivo no está en el nodo, se descarga de aquí
+    remote_key: Optional[str] = None
+
+
+class BackupIn(BaseModel):
+    storage: Optional[StorageSpec] = None   # destino remoto (None = solo local)
+    keep_local: bool = True
+
+
+class BackupDeleteIn(BaseModel):
+    storage: Optional[StorageSpec] = None
+    remote_key: Optional[str] = None
 
 
 @app.get("/jobs/{job_id}", dependencies=[Depends(auth)])
@@ -198,15 +213,43 @@ async def snapshot_delete(uuid: str, name: str):
 
 
 @app.post("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
-async def backup_create(uuid: str, backup_id: int):
-    return {"job_id": start_job(valid_uuid(uuid), driver.backup_create, uuid, backup_id)}
+async def backup_create(uuid: str, backup_id: int, body: Optional[BackupIn] = None):
+    body = body or BackupIn()
+
+    def create():
+        res = driver.backup_create(uuid, backup_id)
+        res.update(local=True, remote_key=None)
+        if body.storage:
+            key = remote.remote_key(body.storage, uuid, backup_id)
+            try:
+                remote.upload(body.storage, backup_path(uuid, backup_id), key)
+            except Exception as e:  # noqa: BLE001 - el backup local sigue siendo válido
+                res["upload_error"] = str(e)
+                return res
+            res["remote_key"] = key
+            if not body.keep_local:
+                driver.backup_delete(uuid, backup_id)
+                res["local"] = False
+        return res
+    return {"job_id": start_job(valid_uuid(uuid), create)}
 
 
 @app.post("/vms/{uuid}/backups/{backup_id}/restore", dependencies=[Depends(auth)])
 async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
     def restore():
         flush_traffic(uuid)
-        return driver.backup_restore(uuid, backup_id, body.disk_gb)
+        local = backup_path(uuid, backup_id)
+        if os.path.isfile(local) or not (body.storage and body.remote_key):
+            return driver.backup_restore(uuid, backup_id, body.disk_gb)
+        # solo existe en el destino remoto: descargar, restaurar y borrar la copia temporal
+        tmp = local + ".remote"
+        os.makedirs(os.path.dirname(tmp), exist_ok=True)
+        try:
+            remote.download(body.storage, body.remote_key, tmp)
+            return driver.backup_restore(uuid, backup_id, body.disk_gb, tmp)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
     return {"job_id": start_job(valid_uuid(uuid), restore)}
 
 
@@ -214,6 +257,21 @@ async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
 async def backup_delete(uuid: str, backup_id: int):
     await run_in_threadpool(_locked, valid_uuid(uuid), driver.backup_delete, uuid, backup_id)
     return {"ok": True}
+
+
+@app.post("/vms/{uuid}/backups/{backup_id}/delete", dependencies=[Depends(auth)])
+async def backup_delete_all(uuid: str, backup_id: int, body: BackupDeleteIn):
+    """Borra la copia local y, si se indica, la remota."""
+    valid_uuid(uuid)
+    await run_in_threadpool(_locked, uuid, driver.backup_delete, uuid, backup_id)
+    if body.storage and body.remote_key:
+        await run_in_threadpool(_run, remote.delete, body.storage, body.remote_key)
+    return {"ok": True}
+
+
+@app.post("/storage/test", dependencies=[Depends(auth)])
+async def storage_test(body: StorageSpec):
+    return await run_in_threadpool(_run, remote.test, body)
 
 
 @app.post("/vms/{uuid}/{action}", dependencies=[Depends(auth)])

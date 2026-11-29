@@ -361,8 +361,8 @@ class LibvirtDriver:
             raise DriverError("backup en caliente no generó el archivo")
         qemu_img("check", target)
 
-    def backup_restore(self, uuid: str, backup_id: int, disk_gb: int):
-        src = backup_path(uuid, backup_id)
+    def backup_restore(self, uuid: str, backup_id: int, disk_gb: int, src: str | None = None):
+        src = src or backup_path(uuid, backup_id)
         if not os.path.isfile(src):
             raise DriverError("el archivo de backup no existe en el nodo")
         disk, _ = self._paths(uuid)

@@ -1,10 +1,11 @@
 """Operaciones largas (crear/reinstalar/borrar) ejecutadas en hilos, con registro en la tabla tasks."""
+import json
 import logging
 import threading
 
 from sqlalchemy import update
 
-from . import agent_client
+from . import agent_client, notify
 from .db import SessionLocal
 from datetime import datetime, timezone
 
@@ -88,6 +89,13 @@ def do_reinstall(password, ssh_key):
 
 def do_delete():
     def fn(db, vm: VM):
+        for b in vm.backups:  # las copias remotas no viven en el nodo: borrarlas antes
+            if b.remote_key and b.storage:
+                try:
+                    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete",
+                                      delete_payload(b), timeout=600)
+                except agent_client.AgentError:
+                    log.exception("no se pudo borrar la copia remota del backup %s", b.id)
         agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}", timeout=300)
         db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None))
         db.execute(update(Task).where(Task.vm_id == vm.id).values(vm_id=None))
@@ -139,25 +147,61 @@ def do_snapshot_delete(snap_id):
 
 
 # ---- backups ----
+def storage_spec(storage) -> dict:
+    return {"kind": storage.kind, **json.loads(storage.config or "{}")}
+
+
+def delete_payload(b: Backup) -> dict:
+    if b.remote_key and b.storage:
+        return {"storage": storage_spec(b.storage), "remote_key": b.remote_key}
+    return {}
+
+
+def _notify_backup_problem(db, vm: VM, b: Backup, problem: str, client: bool = True):
+    when = "automático" if b.kind == "auto" else "manual"
+    text = f"Problema con el backup {when} de {vm.hostname} (nodo {vm.node.name}).\n\nDetalle: {problem}"
+    subject = f"Backup fallido: {vm.hostname}" if client else f"Backup sin copia remota: {vm.hostname}"
+    notify.notify_admins(db, "backup_failed", subject, text,
+                         dedup=f"b{b.id}", path=f"/#/vm/{vm.id}")
+    if client and b.kind == "manual":  # el cliente lo pidió y no tiene su backup: también se le avisa
+        notify.notify_user(db, vm.user, "backup_failed", f"No se pudo completar el backup de {vm.hostname}",
+                           f"El backup que solicitaste de {vm.hostname} no se ha podido completar. "
+                           "Puedes intentarlo de nuevo; si vuelve a fallar, contacta con soporte.",
+                           dedup=f"b{b.id}", path=f"/#/vm/{vm.id}")
+
+
 def do_backup_create(backup_id):
     def fn(db, vm: VM):
         b = db.get(Backup, backup_id)
         b.status = "running"
         db.commit()
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}")["job_id"]
+        body = {}
+        if b.storage:
+            body = {"storage": storage_spec(b.storage), "keep_local": b.storage.keep_local}
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}", body)["job_id"]
         res = agent_client.wait_job(vm.node, job)
         b.status, b.size_bytes, b.finished_at = "ready", res.get("size_bytes", 0), utcnow()
+        b.remote_key, b.local = res.get("remote_key") or "", res.get("local", True)
+        if res.get("upload_error"):
+            b.message = f"guardado solo en el nodo: la subida a «{b.storage.name}» falló ({res['upload_error']})"
+            _notify_backup_problem(db, vm, b, b.message, client=False)  # el cliente sí tiene su backup
         db.commit()
         if b.kind == "auto":
             rotate_auto_backups(db, vm)
-    return fn, _set(Backup, backup_id, status="failed", message=ERROR)
+
+    def on_fail(db, err):
+        _set(Backup, backup_id, status="failed", message=ERROR)(db, err)
+        b = db.get(Backup, backup_id)
+        if b:
+            _notify_backup_problem(db, b.vm, b, str(err))
+    return fn, on_fail
 
 
 def do_backup_restore(backup_id):
     def fn(db, vm: VM):
         b = db.get(Backup, backup_id)
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore",
-                                {"disk_gb": vm.disk_gb})["job_id"]
+        body = {"disk_gb": vm.disk_gb, **delete_payload(b)}
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore", body)["job_id"]
         agent_client.wait_job(vm.node, job)
         b.status, vm.status = "ready", "running"
         vm.snapshots.clear()  # los snapshots internos se pierden al sustituir el disco
@@ -168,7 +212,7 @@ def do_backup_restore(backup_id):
 def do_backup_delete(backup_id, prev_status="ready"):
     def fn(db, vm: VM):
         b = db.get(Backup, backup_id)
-        agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/backups/{b.id}", timeout=300)
+        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete", delete_payload(b), timeout=600)
         db.delete(b)
         db.commit()
     return fn, _set(Backup, backup_id, status=prev_status)
@@ -179,7 +223,8 @@ def rotate_auto_backups(db, vm: VM):
     autos = [b for b in vm.backups if b.kind == "auto" and b.status == "ready"]
     for old in sorted(autos, key=lambda b: b.id, reverse=True)[keep:]:
         try:
-            agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/backups/{old.id}", timeout=300)
+            agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{old.id}/delete",
+                              delete_payload(old), timeout=600)
             db.delete(old)
             db.commit()
         except agent_client.AgentError:

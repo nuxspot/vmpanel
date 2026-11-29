@@ -2,3 +2,5 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 pydantic>=2.5
 # python3-libvirt se instala desde apt (sudo apt install python3-libvirt)
+boto3>=1.34      # backups remotos en S3 / compatibles (B2, Wasabi, MinIO, R2...)
+paramiko>=3.4    # backups remotos por SFTP

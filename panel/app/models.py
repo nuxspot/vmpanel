@@ -18,6 +18,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     is_admin: Mapped[bool] = mapped_column(default=False)
     max_vms: Mapped[int] = mapped_column(default=5)
+    notify_email: Mapped[bool] = mapped_column(default=True)  # recibir avisos por email
     created_at: Mapped[datetime] = mapped_column(default=now)
     vms: Mapped[list["VM"]] = relationship(back_populates="user")
 
@@ -35,6 +36,8 @@ class Node(Base):
     cpu_limit: Mapped[int] = mapped_column(default=0)        # vCPUs totales (0 = sin límite)
     ram_limit_mb: Mapped[int] = mapped_column(default=0)
     disk_limit_gb: Mapped[int] = mapped_column(default=0)
+    fail_count: Mapped[int] = mapped_column(default=0)          # lecturas fallidas seguidas
+    offline_notified: Mapped[bool] = mapped_column(default=False)
     vms: Mapped[list["VM"]] = relationship(back_populates="node")
 
 
@@ -50,6 +53,8 @@ class Plan(Base):
     bandwidth_gb: Mapped[int] = mapped_column(default=0)  # tráfico mensual en GB (0 = ilimitado)
     overage_action: Mapped[str] = mapped_column(String(10), default="throttle")  # none | throttle | suspend
     throttle_mbps: Mapped[int] = mapped_column(default=1)  # velocidad al superar el límite
+    backup_storage_id: Mapped[Optional[int]] = mapped_column(ForeignKey("backup_storages.id"), nullable=True)
+    backup_storage: Mapped[Optional["BackupStorage"]] = relationship()
     max_snapshots: Mapped[int] = mapped_column(default=2)
     max_backups: Mapped[int] = mapped_column(default=2)        # backups manuales
     auto_backups_keep: Mapped[int] = mapped_column(default=0)  # backups diarios a conservar (0 = desactivado)
@@ -156,10 +161,48 @@ class Backup(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     os_name: Mapped[str] = mapped_column(String(100), default="")
+    storage_id: Mapped[Optional[int]] = mapped_column(ForeignKey("backup_storages.id"), nullable=True)
+    remote_key: Mapped[str] = mapped_column(String(500), default="")  # "" = no está en remoto
+    local: Mapped[bool] = mapped_column(default=True)                 # hay copia en el nodo
     message: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(default=now)
     finished_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     vm: Mapped["VM"] = relationship(back_populates="backups")
+    storage: Mapped[Optional["BackupStorage"]] = relationship()
+
+
+class BackupStorage(Base):
+    """Destino remoto de backups. config es JSON con los campos de S3 o SFTP (incluye secretos)."""
+    __tablename__ = "backup_storages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    kind: Mapped[str] = mapped_column(String(10))  # s3 | sftp
+    config: Mapped[str] = mapped_column(Text, default="{}")
+    keep_local: Mapped[bool] = mapped_column(default=True)  # conservar también la copia en el nodo
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
+class EmailOutbox(Base):
+    """Cola de emails. dedup_key evita enviar dos veces el mismo aviso (p. ej. tráfico 80% de un mes)."""
+    __tablename__ = "email_outbox"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    to_addr: Mapped[str] = mapped_column(String(255))
+    subject: Mapped[str] = mapped_column(String(255))
+    body_text: Mapped[str] = mapped_column(Text)
+    body_html: Mapped[str] = mapped_column(Text, default="")
+    event: Mapped[str] = mapped_column(String(40), default="")
+    dedup_key: Mapped[Optional[str]] = mapped_column(String(200), unique=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # pending | sent | failed
+    attempts: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    sent_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
 
 class Task(Base):

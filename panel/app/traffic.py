@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import func, select
 
-from . import agent_client, config
+from . import agent_client, config, notify
 from .db import SessionLocal
 from .models import VM, Node, Task, TrafficDaily
 
@@ -53,14 +53,14 @@ def month_usage(db, vm_ids, start: date | None = None) -> dict[int, tuple[int, i
 # ---------------- recogida ----------------
 def collect(db):
     day = today()
-    for node in db.scalars(select(Node)):
-        if not node.vms:
-            continue
+    for node in db.scalars(select(Node).where(Node.enabled)):
         try:
             totals = agent_client.call(node, "GET", "/traffic", timeout=20)
         except agent_client.AgentError as e:
             log.warning("tráfico: %s", e)
+            node_failed(db, node, str(e))
             continue
+        node_ok(db, node)
         for vm in node.vms:
             t = totals.get(vm.uuid)
             if not t:
@@ -77,6 +77,29 @@ def collect(db):
                 row.in_bytes += d_in
                 row.out_bytes += d_out
         db.commit()
+
+
+# ---------------- estado de los nodos ----------------
+OFFLINE_AFTER = 2  # lecturas fallidas seguidas antes de avisar
+
+
+def node_failed(db, node: Node, error: str):
+    node.fail_count += 1
+    if node.fail_count >= OFFLINE_AFTER and not node.offline_notified:
+        node.offline_notified = True
+        notify.notify_admins(db, "node_offline", f"Nodo {node.name} no responde",
+                             f"El nodo {node.name} ({node.api_url}) no responde desde hace "
+                             f"{node.fail_count} comprobaciones seguidas.\n\nÚltimo error: {error}\n\n"
+                             f"Sus {len(node.vms)} servidores pueden estar afectados.", path="/#/admin/nodes")
+    db.commit()
+
+
+def node_ok(db, node: Node):
+    if node.offline_notified:
+        notify.notify_admins(db, "node_offline", f"Nodo {node.name} de nuevo en línea",
+                             f"El nodo {node.name} vuelve a responder.", path="/#/admin/nodes")
+    node.fail_count, node.offline_notified = 0, False
+    db.commit()
 
 
 # ---------------- límite ----------------
@@ -96,6 +119,8 @@ def enforce(db, only_vm: VM | None = None):
         over = bool(limit) and used >= limit and not exempt
         action = vm.plan.overage_action if vm.plan else "none"
         msg = f"{used / GB:.1f} GB de {limit / GB:.0f} GB" if limit else ""
+        if limit and not exempt:
+            warn_user(db, vm, used, limit, action)
         try:
             if over and action == "throttle" and not vm.throttled:
                 agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/netspeed", {"mbps": vm.plan.throttle_mbps})
@@ -117,6 +142,29 @@ def enforce(db, only_vm: VM | None = None):
         except agent_client.AgentError as e:
             log.warning("tráfico: no se pudo aplicar el límite a %s: %s", vm.hostname, e)
         db.commit()
+
+
+def warn_user(db, vm: VM, used: int, limit: int, action: str):
+    """Avisos al cliente al 80 % y al 100 % (una vez por mes y VM)."""
+    pct = used / limit * 100
+    month = month_key()
+    detail = f"{vm.hostname} ha usado {used / GB:.1f} GB de {limit / GB:.0f} GB este mes ({pct:.0f} %)."
+    consequence = {
+        "throttle": f"la velocidad de red se reducirá a {vm.plan.throttle_mbps} Mbit/s hasta el día 1",
+        "suspend": "el servidor se suspenderá hasta el día 1",
+        "none": "no se aplicará ninguna restricción",
+    }.get(action, "")
+    path = f"/#/vm/{vm.id}"
+    if pct >= 100:
+        applied = {"throttle": f"La velocidad de red se ha reducido a {vm.plan.throttle_mbps} Mbit/s hasta el día 1.",
+                   "suspend": "El servidor se ha suspendido hasta el día 1.",
+                   "none": "Tu plan no aplica restricciones."}.get(action, "")
+        notify.notify_user(db, vm.user, "traffic_100", f"Has superado el tráfico de {vm.hostname}",
+                           f"{detail}\n\n{applied}", dedup=f"{vm.id}:{month}", path=path,
+                           cc_admins=action == "suspend")
+    elif pct >= 80:
+        notify.notify_user(db, vm.user, "traffic_80", f"{vm.hostname} ha usado el {pct:.0f} % de su tráfico",
+                           f"{detail}\n\nSi llega al 100 %, {consequence}.", dedup=f"{vm.id}:{month}", path=path)
 
 
 def run_once():

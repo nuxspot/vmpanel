@@ -161,7 +161,7 @@ function shell(active, content) {
   if (ME.is_admin) {
     nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
       ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
-      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/storages", "Destinos de backup")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}${link("/admin/settings", "Ajustes")}`;
   }
   app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
     <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
@@ -185,7 +185,14 @@ function viewAccount() {
   shell("/account", `<h1>Mi cuenta</h1><div class="card" style="max-width:460px"><h2>Cambiar contraseña</h2><form>
     <label>Contraseña actual</label><input type="password" name="current_password" required>
     <label>Nueva contraseña (mín. 8)</label><input type="password" name="new_password" minlength="8" required>
-    <button class="btn primary" style="margin-top:16px">Guardar</button></form></div>`);
+    <button class="btn primary" style="margin-top:16px">Guardar</button></form></div>
+    <div class="card" style="max-width:460px"><h2>Avisos por email</h2>
+    <label class="check"><input type="checkbox" id="notify" ${ME.notify_email ? "checked" : ""}> Recibir avisos en ${esc(ME.email)}</label>
+    <p class="muted" style="margin-bottom:0">Por ejemplo, cuando un servidor se acerca a su límite de tráfico o un backup falla.</p></div>`);
+  $("#notify").onchange = async (e) => {
+    try { const r = await api("POST", "/me/notifications", { notify_email: e.target.checked }); ME.notify_email = r.notify_email; toast("Preferencia guardada"); }
+    catch (err) { toast(err.message, true); }
+  };
   $("main form").onsubmit = async (e) => {
     e.preventDefault();
     try { await api("POST", "/me/password", formData(e.target)); e.target.reset(); toast("Contraseña actualizada"); }
@@ -333,7 +340,8 @@ async function viewVM(id) {
       ? `Copias completas del disco. Backup automático diario a las ${String(r.auto_hour).padStart(2, "0")}:00; se conservan los últimos ${r.auto_keep}.`
       : "Copias completas del disco, guardadas fuera de la VM. Tu plan no incluye backups automáticos.";
     el.innerHTML = r.items.length ? `<table><tbody>${r.items.map((b) => `<tr>
-      <td><b>${fmtDate(b.created_at)}</b><div class="muted" style="font-size:12px">${badge(b.kind)} ${esc(b.os)}${b.size_bytes ? " · " + fmtBytes(b.size_bytes) : ""}</div>
+      <td><b>${fmtDate(b.created_at)}</b><div class="muted" style="font-size:12px">${badge(b.kind)} ${esc(b.os)}${b.size_bytes ? " · " + fmtBytes(b.size_bytes) : ""}${b.location ? " · 📍 " + esc(b.location) : ""}</div>
+      ${b.status === "ready" && b.message ? `<div style="font-size:12px;color:var(--warn)">${esc(b.message)}</div>` : ""}
       ${b.status === "failed" && b.message ? `<div style="font-size:12px;color:var(--err)">${esc(b.message)}</div>` : ""}</td>
       <td>${badge(b.status)}</td><td style="text-align:right;white-space:nowrap">${rowBtns(b,
         `<button class="btn sm" data-restore="${b.id}">Restaurar</button> <button class="btn sm danger" data-del="${b.id}">Borrar</button>`)}</td></tr>`).join("")}</tbody></table>`
@@ -542,12 +550,13 @@ const viewNodes = () => viewCrud({
   ],
 });
 
-const viewPlans = () => viewCrud({
+const viewPlans = async () => { const storages = await api("GET", "/admin/storages"); return viewCrud({
   path: "/admin/plans", title: "Planes", endpoint: "/admin/plans",
   columns: [["name", "Nombre"], ["vcpus", "vCPU"], ["ram_mb", "RAM", fmtMB], ["disk_gb", "Disco", (v) => v + " GB"],
     ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")],
     ["bandwidth_gb", "Tráfico/mes", (v, it) => (v ? `${v} GB · ${{ throttle: "limita", suspend: "suspende", none: "avisa" }[it.overage_action]}` : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")],
-    ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")]],
+    ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")],
+    ["backup_storage_id", "Destino backups", (v) => (v ? esc(storages.find((s) => s.id === v)?.name || "?") : "solo nodo")]],
   fields: () => () => [
     { name: "name", label: "Nombre", required: true }, { name: "vcpus", label: "vCPU", type: "number", value: 1 },
     { name: "ram_mb", label: "RAM (MB)", type: "number", value: 1024 }, { name: "disk_gb", label: "Disco (GB)", type: "number", value: 20 },
@@ -560,8 +569,10 @@ const viewPlans = () => viewCrud({
     { name: "max_snapshots", label: "Máximo de snapshots", type: "number", value: 2 },
     { name: "max_backups", label: "Máximo de backups manuales", type: "number", value: 2 },
     { name: "auto_backups_keep", label: "Backups diarios a conservar (0 = sin backups automáticos)", type: "number", value: 0, full: true },
+    { name: "backup_storage_id", label: "Destino de los backups", int: true, full: true,
+      options: [{ value: "", label: "Solo en el nodo" }, ...storages.map((s) => ({ value: s.id, label: `${s.name} (${s.kind.toUpperCase()})` }))] },
   ],
-});
+}); };
 
 const viewTemplates = () => viewCrud({
   path: "/admin/templates", title: "Plantillas de SO", endpoint: "/admin/templates",
@@ -619,9 +630,10 @@ async function viewBackups() {
     <div class="grid"><div class="stat"><div class="k">Backups disponibles</div><div class="v">${r.items.filter((b) => b.status === "ready").length}</div></div>
     <div class="stat"><div class="k">Espacio ocupado</div><div class="v">${fmtBytes(total)}</div></div>
     <div class="stat"><div class="k">Ronda automática diaria</div><div class="v">${String(r.auto_hour).padStart(2, "0")}:00</div></div></div>
-    <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Servidor</th><th>Nodo</th><th>Tipo</th><th>Tamaño</th><th>Estado</th></tr></thead><tbody>
+    <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Servidor</th><th>Nodo</th><th>Tipo</th><th>Tamaño</th><th>Ubicación</th><th>Estado</th></tr></thead><tbody>
     ${r.items.map((b) => `<tr><td>${fmtDate(b.created_at)}</td><td><a href="#/vm/${b.vm_id}">${esc(b.hostname)}</a></td><td>${esc(b.node)}</td>
-      <td>${badge(b.kind)}</td><td>${b.size_bytes ? fmtBytes(b.size_bytes) : "—"}</td>
+      <td>${badge(b.kind)}</td><td>${b.size_bytes ? fmtBytes(b.size_bytes) : "—"}</td><td>${esc(b.location || "—")}
+        ${b.status === "ready" && b.message ? `<div style="font-size:12px;color:var(--warn)">${esc(b.message)}</div>` : ""}</td>
       <td>${badge(b.status)}${b.status === "failed" ? `<div class="muted" style="font-size:12px">${esc(b.message)}</div>` : ""}</td></tr>`).join("")}
     </tbody></table></div>` : `<div class="empty">Sin backups.</div>`}</div>
     <div class="card muted">Los backups se guardan en <span class="mono">/var/lib/vmpanel/backups</span> de cada nodo. Monta ahí un NFS o un disco aparte
@@ -658,6 +670,102 @@ async function viewTraffic() {
   timers.push(setTimeout(route, 60000));
 }
 
+// ---------------- destinos remotos de backups ----------------
+function storageFields(kind, it) {
+  const secret = (name, label) => ({ name, label: it?.["has_" + name] ? `${label} (vacío = no cambiar)` : label, type: name === "private_key" ? "textarea" : "password", full: name === "private_key" });
+  const common = [{ name: "name", label: "Nombre", required: true, placeholder: kind === "s3" ? "Backblaze B2" : "Servidor de backups" }];
+  const tail = [{ name: "keep_local", label: "Conservar también la copia en el nodo (restauración más rápida)", type: "checkbox", value: true }];
+  if (kind === "s3") return [...common,
+    { name: "endpoint", label: "Endpoint (vacío = Amazon S3)", placeholder: "https://s3.eu-central-003.backblazeb2.com" },
+    { name: "region", label: "Región", placeholder: "eu-central-003" },
+    { name: "bucket", label: "Bucket", required: true }, { name: "prefix", label: "Prefijo (carpeta)", placeholder: "vmpanel/" },
+    { name: "access_key", label: "Access key", required: true }, secret("secret_key", "Secret key"),
+    { name: "path_style", label: "Direccionamiento path-style (MinIO y similares)", type: "checkbox" }, ...tail];
+  return [...common,
+    { name: "host", label: "Host", required: true }, { name: "port", label: "Puerto", type: "number", value: 22 },
+    { name: "username", label: "Usuario", required: true }, { name: "prefix", label: "Ruta remota", placeholder: "/srv/backups/vmpanel" },
+    secret("password", "Contraseña (o usa clave privada)"), secret("private_key", "Clave privada (OpenSSH/PEM, sin contraseña)"),
+    { name: "host_fingerprint", label: "Huella del servidor (SHA256:…) — recomendada; «Probar» te la muestra", full: true }, ...tail];
+}
+
+async function viewStorages() {
+  const items = await api("GET", "/admin/storages");
+  shell("/admin/storages", `<div class="row between"><h1>Destinos de backup</h1><div class="row">
+      <button class="btn primary" data-new="s3">+ S3 / compatible</button><button class="btn primary" data-new="sftp">+ SFTP</button></div></div>
+    <div class="card">${items.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Tipo</th><th>Destino</th><th>Copia local</th><th>Usado por</th><th></th></tr></thead><tbody>
+    ${items.map((s) => `<tr><td><b>${esc(s.name)}</b></td><td>${s.kind.toUpperCase()}</td>
+      <td class="mono" style="font-size:12px">${s.kind === "s3" ? esc(`${s.endpoint || "aws"} · ${s.bucket}/${s.prefix || ""}`) : esc(`${s.username}@${s.host}:${s.port} ${s.prefix || "~"}`)}
+        ${s.kind === "sftp" && !s.host_fingerprint ? `<div style="color:var(--warn);font-family:system-ui">⚠ huella del servidor sin fijar</div>` : ""}</td>
+      <td>${s.keep_local ? "sí" : "no"}</td><td>${s.plans.length ? esc(s.plans.join(", ")) : "<span class='muted'>ningún plan</span>"}<div class="muted" style="font-size:12px">${s.backups} backups</div></td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-test="${s.id}">Probar</button> <button class="btn sm" data-edit="${s.id}">Editar</button>
+        <button class="btn sm danger" data-del="${s.id}">Borrar</button></td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">Sin destinos remotos: los backups se guardan solo en los nodos.</div>`}</div>
+    <div class="card muted">Los backups los sube cada nodo directamente al destino, así que el destino debe ser accesible desde los nodos.
+      Después asigna el destino a uno o varios planes. Compatible con Amazon S3, Backblaze B2, Wasabi, Cloudflare R2, MinIO y cualquier servidor SFTP.</div>`);
+  const save = (kind, it) => formModal(`${it ? "Editar" : "Nuevo"} destino ${kind.toUpperCase()}`, storageFields(kind, it), it,
+    async (d) => { await api(it ? "PUT" : "POST", `/admin/storages${it ? "/" + it.id : ""}`, { ...d, kind }); closeModal(); toast("Guardado"); route(); });
+  document.querySelectorAll("[data-new]").forEach((b) => (b.onclick = () => save(b.dataset.new)));
+  document.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => { const it = items.find((x) => x.id === Number(b.dataset.edit)); save(it.kind, it); }));
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Borrar este destino?", async () => {
+    await api("DELETE", `/admin/storages/${b.dataset.del}`); toast("Eliminado"); route(); })));
+  document.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {
+    const it = items.find((x) => x.id === Number(b.dataset.test));
+    b.disabled = true; b.textContent = "Probando…";
+    try {
+      const res = await api("POST", `/admin/storages/${it.id}/test`);
+      const fp = res.find((r) => r.fingerprint)?.fingerprint;
+      const box = modal(`<h2>Prueba de «${esc(it.name)}»</h2><table><tbody>${res.map((r) => `<tr><td><b>${esc(r.node)}</b></td>
+        <td>${r.ok ? badge("done", "", "correcto") : badge("failed", "", "error")}</td><td class="muted" style="font-size:12px">${esc(r.error || "")}</td></tr>`).join("")}</tbody></table>
+        ${fp ? `<p>Huella del servidor SFTP:</p><div class="secret">${esc(fp)}</div>` : ""}
+        <div class="row" style="justify-content:flex-end;margin-top:16px">
+        ${fp && it.host_fingerprint !== fp ? `<button class="btn" id="pin">Fijar esta huella</button>` : ""}<button class="btn primary" data-close>Cerrar</button></div>`);
+      box.querySelector("[data-close]").onclick = closeModal;
+      const pin = box.querySelector("#pin");
+      if (pin) pin.onclick = async () => { await api("PUT", `/admin/storages/${it.id}`, { ...it, host_fingerprint: fp }); closeModal(); toast("Huella fijada"); route(); };
+    } catch (e) { toast(e.message, true); }
+    b.disabled = false; b.textContent = "Probar";
+  }));
+}
+
+// ---------------- ajustes: email ----------------
+async function viewSettings() {
+  const [s, emails] = await Promise.all([api("GET", "/admin/settings"), api("GET", "/admin/emails")]);
+  const bool = (v) => v === true || v === "true";
+  shell("/admin/settings", `<h1>Ajustes</h1>
+    <div class="card"><h2>Servidor de correo (SMTP)</h2><form id="smtp"><div class="form-grid">
+      ${field({ name: "smtp_host", label: "Servidor SMTP", placeholder: "smtp.ejemplo.com" }, s.smtp_host)}
+      ${field({ name: "smtp_port", label: "Puerto", type: "number" }, s.smtp_port)}
+      ${field({ name: "smtp_security", label: "Seguridad", options: [{ value: "starttls", label: "STARTTLS (587)" }, { value: "ssl", label: "SSL/TLS (465)" }, { value: "none", label: "Ninguna (solo redes de confianza)" }] }, s.smtp_security)}
+      ${field({ name: "smtp_user", label: "Usuario" }, s.smtp_user)}
+      ${field({ name: "smtp_password", label: s.has_smtp_password ? "Contraseña (vacío = no cambiar)" : "Contraseña", type: "password" }, "")}
+      ${field({ name: "mail_from", label: "Remitente", placeholder: "avisos@ejemplo.com" }, s.mail_from)}
+      ${field({ name: "mail_from_name", label: "Nombre del remitente" }, s.mail_from_name)}
+      ${field({ name: "panel_url", label: "URL del panel (para los enlaces)", placeholder: "https://panel.ejemplo.com" }, s.panel_url)}
+      ${field({ name: "admin_emails", label: "Emails de administración (coma; vacío = todos los admins)", full: true }, s.admin_emails)}
+    </div><h2 style="margin-top:20px">Avisos activos</h2>
+      ${Object.entries(s.events).map(([k, label]) => field({ name: "notify_" + k, label, type: "checkbox" }, bool(s["notify_" + k]))).join("")}
+      <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>
+    <div class="card"><h2>Enviar email de prueba</h2><form id="test" class="row" style="flex-wrap:nowrap">
+      <input name="to" type="email" required value="${esc(ME.email)}"><button class="btn" style="white-space:nowrap">Enviar prueba</button></form>
+      <p class="muted" style="margin-bottom:0">Guarda los ajustes antes de probar.</p></div>
+    <div class="card"><h2>Últimos emails</h2>${emails.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Para</th><th>Asunto</th><th>Estado</th><th></th></tr></thead><tbody>
+      ${emails.map((m) => `<tr><td class="muted">${fmtDate(m.created_at)}</td><td>${esc(m.to)}</td><td>${esc(m.subject)}</td>
+        <td>${badge({ sent: "done", pending: "pending", failed: "failed" }[m.status], "", { sent: "enviado", pending: "pendiente", failed: "fallido" }[m.status])}
+        ${m.error ? `<div class="muted" style="font-size:12px">${esc(m.error)}</div>` : ""}</td>
+        <td>${m.status === "failed" ? `<button class="btn sm" data-retry="${m.id}">Reintentar</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">Todavía no se ha enviado ningún email.</div>`}</div>`);
+  $("#smtp").onsubmit = async (e) => {
+    e.preventDefault();
+    try { await api("PUT", "/admin/settings", formData(e.target)); toast("Ajustes guardados"); route(); } catch (err) { toast(err.message, true); }
+  };
+  $("#test").onsubmit = async (e) => {
+    e.preventDefault(); const btn = e.target.querySelector("button"); btn.disabled = true;
+    try { await api("POST", "/admin/settings/test-email", formData(e.target)); toast("Email de prueba enviado"); } catch (err) { toast(err.message, true); }
+    btn.disabled = false;
+  };
+  document.querySelectorAll("[data-retry]").forEach((b) => (b.onclick = async () => { await api("POST", `/admin/emails/${b.dataset.retry}/retry`); toast("Reintentando…"); setTimeout(route, 2500); }));
+}
+
 async function viewTasks() {
   const tasks = await api("GET", "/admin/tasks");
   shell("/admin/tasks", `<h1>Tareas</h1><div class="card">${tasks.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Acción</th><th>VM</th><th>Estado</th><th>Fecha</th><th>Mensaje</th></tr></thead><tbody>
@@ -692,6 +800,8 @@ async function route() {
     else if (h === "/admin/tasks") await viewTasks();
     else if (h === "/admin/backups") await viewBackups();
     else if (h === "/admin/traffic") await viewTraffic();
+    else if (h === "/admin/storages") await viewStorages();
+    else if (h === "/admin/settings") await viewSettings();
     else location.hash = "#/";
   } catch (e) { if (ME) toast(e.message, true); }
 }
