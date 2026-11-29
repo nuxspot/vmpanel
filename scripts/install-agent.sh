@@ -1,13 +1,55 @@
 #!/usr/bin/env bash
-# Instala el agente VMPanel en un nodo Ubuntu 22.04/24.04 con KVM.
+# Instala el agente VMPanel en un nodo Ubuntu 22.04/24.04: KVM, libvirt y el agente.
 # Uso: sudo PANEL_IP=1.2.3.4 ./scripts/install-agent.sh
+#      sudo PANEL_IP=1.2.3.4 CREATE_BRIDGE=1 ./scripts/install-agent.sh   (crea también el bridge br0)
+# Variables: PORT (8443), BRIDGE (br0), IFACE (interfaz física para el bridge; por defecto la de la ruta
+#            por defecto), CREATE_BRIDGE=1, SKIP_KVM_CHECK=1 (no recomendado: las VMs no arrancarán sin KVM)
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root (sudo)"; exit 1; }
 
 PORT="${PORT:-8443}"
 BRIDGE="${BRIDGE:-br0}"
 PANEL_IP="${PANEL_IP:-}"
+CREATE_BRIDGE="${CREATE_BRIDGE:-0}"
+SKIP_KVM_CHECK="${SKIP_KVM_CHECK:-0}"
+CPUINFO="${CPUINFO:-/proc/cpuinfo}"  # configurable solo para pruebas
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+kvm_fail() {
+  echo
+  echo "ERROR: este servidor no puede ejecutar máquinas virtuales con KVM."
+  echo "       $1"
+  echo
+  echo "       (Si sabes lo que haces, SKIP_KVM_CHECK=1 instala igualmente, pero las VMs no arrancarán.)"
+  exit 1
+}
+
+# ---------- 1. ¿Hay virtualización por hardware? (antes de instalar nada) ----------
+if [ "$SKIP_KVM_CHECK" != "1" ]; then
+  echo "==> Comprobando la virtualización por hardware"
+  [ "$(uname -m)" = "x86_64" ] || kvm_fail "Arquitectura $(uname -m): VMPanel solo soporta x86_64."
+  if systemd-detect-virt --container >/dev/null 2>&1; then
+    kvm_fail "Esto es un contenedor ($(systemd-detect-virt --container)), no un servidor: KVM no funciona dentro de contenedores."
+  fi
+  VIRT="$(systemd-detect-virt --vm 2>/dev/null || true)"
+  if ! grep -Eqw 'vmx|svm' "$CPUINFO"; then
+    if [ -n "$VIRT" ] && [ "$VIRT" != "none" ]; then
+      kvm_fail "Este servidor ya es una máquina virtual ($VIRT) y su proveedor no le da virtualización anidada.
+       Usa un servidor dedicado (bare metal) o un VPS con «nested virtualization» activada."
+    fi
+    kvm_fail "El procesador no muestra VT-x (Intel) ni AMD-V (AMD). Actívalo en la BIOS/UEFI:
+       suele llamarse «Intel Virtualization Technology», «VT-x», «SVM Mode» o «AMD-V»."
+  fi
+  if [ -n "$VIRT" ] && [ "$VIRT" != "none" ]; then
+    echo "    Aviso: servidor virtual ($VIRT) con virtualización anidada: funcionará, pero más lento que en dedicado."
+  fi
+fi
+
+# ---------- 2. bridge de red (opcional) ----------
+if [ "$CREATE_BRIDGE" = "1" ]; then
+  echo "==> Creando el bridge $BRIDGE"
+  BRIDGE="$BRIDGE" IFACE="${IFACE:-}" bash "$SRC_DIR/scripts/create-bridge.sh"
+fi
 
 echo "==> Instalando paquetes (KVM, libvirt, cloud-init tools)"
 export DEBIAN_FRONTEND=noninteractive
@@ -15,7 +57,17 @@ apt-get update -q
 apt-get install -y -q qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients \
   python3-libvirt python3-venv cloud-image-utils cpu-checker openssl
 systemctl enable --now libvirtd
-kvm-ok || echo "AVISO: KVM no disponible. Activa VT-x/AMD-V en la BIOS."
+
+# ---------- 3. ¿Funciona KVM de verdad? ----------
+if [ "$SKIP_KVM_CHECK" != "1" ]; then
+  if grep -qw vmx /proc/cpuinfo; then modprobe kvm_intel 2>/dev/null || true; else modprobe kvm_amd 2>/dev/null || true; fi
+  if [ ! -e /dev/kvm ]; then
+    kvm_fail "El procesador soporta virtualización pero el módulo KVM no carga (no existe /dev/kvm).
+       Suele ser la BIOS/UEFI con la virtualización bloqueada. Mira: dmesg | grep -i kvm"
+  fi
+  kvm-ok >/dev/null 2>&1 || kvm_fail "kvm-ok informa de un problema: $(kvm-ok 2>&1 | tail -2 | tr '\n' ' ')"
+  echo "    KVM disponible: $(grep -qw vmx /proc/cpuinfo && echo Intel VT-x || echo AMD-V)"
+fi
 
 echo "==> Copiando el agente a /opt/vmpanel/agent"
 install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates /var/lib/vmpanel/backups
@@ -81,8 +133,8 @@ fi
 
 if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   echo
-  echo "AVISO: el bridge '$BRIDGE' no existe. Las VMs necesitan uno para tener IP pública."
-  echo "       Mira scripts/netplan-bridge-example.yaml"
+  echo "AVISO: el bridge '$BRIDGE' no existe. Las VMs lo necesitan para tener IP pública. Créalo con:"
+  echo "       sudo ./scripts/create-bridge.sh          (copia tu red actual y se deshace solo si algo falla)"
 fi
 
 source /etc/vmpanel/agent.env

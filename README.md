@@ -57,18 +57,48 @@ pueden estar en la misma máquina o separados.
 
 ### 1. Nodo KVM (en cada servidor físico)
 
-1. Configura un bridge `br0` para que las VMs tengan IP pública. Usa `scripts/netplan-bridge-example.yaml`
-   y aplícalo con `sudo netplan try`.
-2. Instala el agente:
+```bash
+git clone https://github.com/nuxspot/vmpanel.git && cd vmpanel
+sudo PANEL_IP=<IP_DEL_PANEL> CREATE_BRIDGE=1 ./scripts/install-agent.sh
+sudo ./scripts/download-templates.sh ubuntu-24.04 debian-12
+```
 
-   ```bash
-   git clone <tu-repo> vmpanel && cd vmpanel
-   sudo PANEL_IP=<IP_DEL_PANEL> ./scripts/install-agent.sh
-   sudo ./scripts/download-templates.sh ubuntu-24.04 debian-12
-   ```
+El instalador hace esto:
 
-Al terminar, el script muestra la **URL**, el **token** y el **certificado TLS** del nodo.
-Los necesitarás en el panel.
+1. **Comprueba la virtualización por hardware antes de instalar nada.** Si no está disponible, se detiene
+   y explica el motivo:
+   - Está desactivada en la BIOS/UEFI (VT-x o AMD-V).
+   - El servidor ya es un VPS sin virtualización anidada.
+   - Es un contenedor.
+2. **Con `CREATE_BRIDGE=1`, crea el bridge `br0`** que necesitan las VMs para tener IP pública (ver abajo).
+3. **Instala KVM/QEMU, libvirt y cloud-image-utils**, comprueba que existe `/dev/kvm` e instala el agente
+   como servicio con TLS y token.
+
+Al terminar, muestra la **URL**, el **token** y el **certificado TLS** del nodo. Los necesitarás en el panel.
+
+#### Bridge de red (`scripts/create-bridge.sh`)
+
+Se puede ejecutar solo (`sudo ./scripts/create-bridge.sh`) o desde el instalador con `CREATE_BRIDGE=1`.
+`DRY_RUN=1` muestra lo que haría sin tocar nada.
+
+- **Copia la configuración actual de la interfaz principal al bridge:** IPs fijas (varias, IPv4/IPv6) o DHCP,
+  gateway (con `on-link` en redes /32 tipo Hetzner u OVH) y DNS. El bridge usa la MAC de la tarjeta física, así
+  que el DHCP del proveedor le sigue dando la misma IP.
+- **Antes de aplicar:**
+  - Guarda una copia de `/etc/netplan` en `/var/backups/vmpanel-netplan-<fecha>/`.
+  - Programa con systemd una **vuelta atrás automática a los 3 minutos** (`ROLLBACK_SECONDS`), que funciona
+    aunque se corte el SSH.
+- **Después de aplicar:**
+  - Comprueba la IP, la ruta por defecto y la conectividad. Si algo falla, deshace el cambio al momento.
+  - Si lo ejecutas en una terminal, pide que escribas `si` para conservarlo. Si no respondes, también se
+    deshace.
+- **Desactiva la configuración de red de cloud-init**, para que no sobrescriba el bridge al reiniciar.
+- **Para deshacerlo más tarde:** `sudo sh /var/backups/vmpanel-netplan-<fecha>/rollback.sh`.
+- **No soporta bonds, VLANs ni servidores con NetworkManager.** En esos casos configura el bridge a mano;
+  tienes un ejemplo en `scripts/netplan-bridge-example.yaml`.
+- **MACs bloqueadas:** muchos proveedores de dedicados (Hetzner, OVH…) bloquean en el switch las MAC que no
+  conocen. En ese caso las VMs necesitan las **MAC virtuales** que asigna el proveedor. El panel todavía no
+  permite fijar la MAC de una VM (la genera al azar); está en la lista de pendientes.
 
 ### 2. Panel
 
@@ -211,6 +241,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
+- [ ] MAC por IP (MAC virtuales de Hetzner/OVH) y modo de red enrutado sin bridge.
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.
