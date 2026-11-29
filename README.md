@@ -97,8 +97,7 @@ Se puede ejecutar solo (`sudo ./scripts/create-bridge.sh`) o desde el instalador
 - **No soporta bonds, VLANs ni servidores con NetworkManager.** En esos casos configura el bridge a mano;
   tienes un ejemplo en `scripts/netplan-bridge-example.yaml`.
 - **MACs bloqueadas:** muchos proveedores de dedicados (Hetzner, OVH…) bloquean en el switch las MAC que no
-  conocen. En ese caso las VMs necesitan las **MAC virtuales** que asigna el proveedor. El panel todavía no
-  permite fijar la MAC de una VM (la genera al azar); está en la lista de pendientes.
+  conocen. En ese caso usa **MAC virtuales** (ver «MAC virtuales» más abajo).
 
 ### 2. Panel
 
@@ -175,6 +174,26 @@ registro de envíos. Los emails fallidos se reintentan y se pueden volver a envi
 
 Cada aviso se puede desactivar globalmente, y cada cliente puede desactivar los suyos en «Mi cuenta».
 
+## MAC virtuales (Hetzner, OVH…)
+
+Muchos proveedores de servidores dedicados solo dejan pasar por el switch las MAC que conocen. Para las IPs
+adicionales de las VMs, el proveedor te da una **MAC virtual** por IP (en Hetzner: Robot → IPs → «Solicitar MAC
+separada»; en OVH: «Añadir una MAC virtual», tipo `ovh`).
+
+1. En **Admin → Pools de IP** crea el pool. Para IPs sueltas o failover usa **prefijo 32** y el gateway que
+   indica el proveedor. La VM configurará la ruta con `on-link`, necesaria cuando el gateway está fuera de la
+   subred.
+2. Marca **«El proveedor exige MAC virtuales»**. Así el panel nunca asigna una IP que no tenga MAC.
+3. En **Ver IPs → Importar MACs** pega las líneas `IP MAC`, tal como las da el proveedor. Se admiten `:` o `-`
+   y el orden `MAC IP`. La importación es todo o nada, y valida formato, duplicados y que cada IP pertenezca
+   al pool. También se puede editar una a una.
+
+Al crear una VM, su tarjeta de red usa la MAC de su IP. En pools sin MAC se usa una aleatoria, como antes.
+
+**Cambiar la MAC de una IP que ya usa una VM** se aplica al **reinstalar** esa VM; hasta entonces el panel lo
+marca como pendiente. El panel no deja que dos VMs encendidas compartan MAC: si intercambias MACs entre dos
+VMs, apaga una antes de reinstalar la otra.
+
 ## Contador de tráfico mensual
 
 - **Cómo se mide.** Cada minuto el agente lee los contadores de la interfaz de red de cada VM en el host. Los acumula
@@ -241,7 +260,8 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
-- [ ] MAC por IP (MAC virtuales de Hetzner/OVH) y modo de red enrutado sin bridge.
+- [x] MAC virtual por IP (Hetzner, OVH…).
+- [ ] Modo de red enrutado sin bridge, y cambiar la MAC de una VM sin reinstalarla.
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

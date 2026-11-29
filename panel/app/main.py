@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import re
 import os
 import secrets
 import threading
@@ -21,7 +22,7 @@ from . import agent_client, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot,
                      Task, TrafficDaily, User)
-from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
+from .schemas import (ChangePassword, IPMacIn, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
@@ -73,7 +74,8 @@ def vm_out(vm: VM, admin=False):
          "template_id": vm.template_id, "created_at": iso(vm.created_at),
          "gateway": vm.ips[0].pool.gateway if vm.ips else None}
     if admin:
-        d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac)
+        d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac,
+                 mac_pending=bool(vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac))
     return d
 
 
@@ -245,6 +247,9 @@ def vm_reinstall(vm_id: int, body: VMReinstall, user: User = Depends(current_use
     if not tpl or not tpl.enabled:
         raise HTTPException(400, "plantilla no disponible")
     password = body.password or secrets.token_urlsafe(12)
+    if vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac:
+        ensure_mac_not_live(db, vm.ips[0].mac, vm.id)
+        vm.mac = vm.ips[0].mac  # se aplica la MAC virtual asignada a su IP después de crearla
     vm.template_id, vm.status = tpl.id, "reinstalling"
     db.commit()
     t = new_task(db, vm, user, "reinstall")
@@ -599,14 +604,140 @@ crud("templates", OSTemplate, TemplateIn, TPL_F)
 
 
 # ---- pools de IP ----
+def normalize_mac(value: str | None) -> str | None:
+    """Acepta 00:50:56:00:AB:CD, 00-50-56-00-ab-cd o 005056 00abcd. Devuelve minúsculas con ':'."""
+    if value is None or not value.strip():
+        return None
+    hexs = re.sub(r"[^0-9a-fA-F]", "", value)
+    if len(hexs) != 12 or re.search(r"[^0-9a-fA-F:\-.\s]", value.strip()):
+        raise ValueError(f"MAC inválida: {value.strip()}")
+    mac = ":".join(hexs[i:i + 2] for i in range(0, 12, 2)).lower()
+    if int(hexs[:2], 16) & 1:
+        raise ValueError(f"MAC inválida (multicast): {mac}")
+    if mac == "00:00:00:00:00:00":
+        raise ValueError("MAC inválida: 00:00:00:00:00:00")
+    return mac
+
+
+def ensure_mac_not_live(db, mac: str, vm_id: int | None = None):
+    """Dos VMs encendidas con la misma MAC rompen la red: tras intercambiar MACs hay que hacerlo por orden."""
+    other = db.scalar(select(VM).where(VM.mac == mac, VM.id != (vm_id or 0), VM.status != "stopped"))
+    if other:
+        raise HTTPException(409, f"la MAC {mac} la está usando {other.hostname} (encendida). "
+                                 f"Apágala o reinstálala primero para que tome su nueva MAC.")
+
+
+def ensure_mac_free(db, mac: str, ip_id: int | None = None):
+    other = db.scalar(select(IPAddress).where(IPAddress.mac == mac, IPAddress.id != (ip_id or 0)))
+    if other:
+        raise HTTPException(409, f"la MAC {mac} ya está asignada a {other.address}")
+
+
+def ip_row(i: IPAddress, vms: dict) -> dict:
+    vm = vms.get(i.vm_id)
+    return {"id": i.id, "address": i.address, "mac": i.mac, "vm_id": i.vm_id, "vm": vm.hostname if vm else None,
+            # la VM sigue con otra MAC hasta que se reinstale
+            "mac_pending": bool(vm and i.mac and vm.mac != i.mac)}
+
+
 @app.get("/api/admin/ippools", dependencies=admin)
 def list_pools(db: Session = Depends(get_db)):
     out = []
     for p in db.scalars(select(IPPool)):
         used = sum(1 for i in p.ips if i.vm_id)
-        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns")
-                   | {"total": len(p.ips), "used": used})
+        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns", "require_mac")
+                   | {"total": len(p.ips), "used": used, "with_mac": sum(1 for i in p.ips if i.mac),
+                      "free_usable": sum(1 for i in p.ips if not i.vm_id and (i.mac or not p.require_mac))})
     return out
+
+
+@app.put("/api/admin/ippools/{pool_id}", dependencies=admin)
+def update_pool(pool_id: int, body: IPPoolUpdate, db: Session = Depends(get_db)):
+    p = get_or_404(db, IPPool, pool_id)
+    try:
+        ipaddress.ip_address(body.gateway)
+    except ValueError:
+        raise HTTPException(400, "gateway inválido")
+    if body.node_id and not db.get(Node, body.node_id):
+        raise HTTPException(400, "nodo inexistente")
+    for k, v in body.model_dump().items():
+        setattr(p, k, v)
+    db.commit()
+    return {"ok": True}
+
+
+@app.put("/api/admin/ips/{ip_id}", dependencies=admin)
+def set_ip_mac(ip_id: int, body: IPMacIn, db: Session = Depends(get_db)):
+    ip = get_or_404(db, IPAddress, ip_id)
+    try:
+        mac = normalize_mac(body.mac)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if mac:
+        ensure_mac_free(db, mac, ip.id)
+    ip.mac = mac
+    db.commit()
+    vm = db.get(VM, ip.vm_id) if ip.vm_id else None
+    return ip_row(ip, {vm.id: vm} if vm else {})
+
+
+@app.post("/api/admin/ippools/{pool_id}/macs", dependencies=admin)
+def import_macs(pool_id: int, body: MacImport, db: Session = Depends(get_db)):
+    """Asigna MACs en bloque. Una línea por IP: «IP MAC» (separados por espacio, tabulador, coma o ;)."""
+    p = get_or_404(db, IPPool, pool_id)
+    by_addr = {i.address: i for i in p.ips}
+    pairs, errors, seen = [], [], {}
+    for n, line in enumerate(body.text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = [x for x in re.split(r"[\s,;]+", line) if x]
+        if len(parts) != 2:
+            errors.append(f"línea {n}: se esperaba «IP MAC»")
+            continue
+        addr, raw = parts
+        if not _valid_ip(addr) and _valid_ip(raw):
+            addr, raw = raw, addr  # admite también «MAC IP»
+        try:
+            addr = str(ipaddress.ip_address(addr))
+        except ValueError:
+            errors.append(f"línea {n}: IP inválida ({addr})")
+            continue
+        if addr not in by_addr:
+            errors.append(f"línea {n}: {addr} no pertenece a este pool")
+            continue
+        try:
+            mac = normalize_mac(raw)
+        except ValueError as e:
+            errors.append(f"línea {n}: {e}")
+            continue
+        if mac in seen and seen[mac] != addr:
+            errors.append(f"línea {n}: la MAC {mac} se repite ({seen[mac]})")
+            continue
+        seen[mac] = addr
+        pairs.append((by_addr[addr], mac))
+    if errors:
+        raise HTTPException(400, {"errors": errors[:50]})  # todo o nada
+    for ip, mac in pairs:
+        other = db.scalar(select(IPAddress).where(IPAddress.mac == mac, IPAddress.id != ip.id))
+        if other and other.address not in {a.address for a, _ in pairs}:
+            raise HTTPException(409, {"errors": [f"la MAC {mac} ya está asignada a {other.address}"]})
+    for ip, _ in pairs:
+        ip.mac = None  # evita choques al intercambiar MACs entre IPs del mismo lote
+    db.flush()
+    for ip, mac in pairs:
+        ip.mac = mac
+    db.commit()
+    return {"updated": len(pairs),
+            "pending": sum(1 for ip, mac in pairs if ip.vm_id and db.get(VM, ip.vm_id).mac != mac)}
+
+
+def _valid_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
 
 
 @app.post("/api/admin/ippools", dependencies=admin)
@@ -635,8 +766,8 @@ def create_pool(body: IPPoolIn, db: Session = Depends(get_db)):
 @app.get("/api/admin/ippools/{pool_id}/ips", dependencies=admin)
 def pool_ips(pool_id: int, db: Session = Depends(get_db)):
     p = get_or_404(db, IPPool, pool_id)
-    vms = {v.id: v.hostname for v in db.scalars(select(VM).where(VM.id.in_([i.vm_id for i in p.ips if i.vm_id])))}
-    return [{"id": i.id, "address": i.address, "vm_id": i.vm_id, "vm": vms.get(i.vm_id)} for i in p.ips]
+    vms = {v.id: v for v in db.scalars(select(VM).where(VM.id.in_([i.vm_id for i in p.ips if i.vm_id])))}
+    return [ip_row(i, vms) for i in p.ips]
 
 
 @app.delete("/api/admin/ippools/{pool_id}", dependencies=admin)
@@ -721,12 +852,14 @@ def pick_node(db, plan: Plan) -> Node:
 def allocate_ip(db, node: Node) -> IPAddress:
     q = (select(IPAddress).join(IPPool).where(IPAddress.vm_id.is_(None))
          .where((IPPool.node_id == node.id) | IPPool.node_id.is_(None))
+         .where(~IPPool.require_mac | IPAddress.mac.is_not(None))  # pools con MAC virtual: solo IPs con MAC
          .order_by(IPPool.node_id.is_(None), IPAddress.id).limit(1))
     if engine.dialect.name != "sqlite":
         q = q.with_for_update(skip_locked=True)
     ip = db.scalar(q)
     if not ip:
-        raise HTTPException(409, f"no quedan IPs libres para el nodo {node.name}")
+        raise HTTPException(409, f"no quedan IPs libres para el nodo {node.name} "
+                                 "(en pools que exigen MAC virtual solo cuentan las IPs con MAC)")
     return ip
 
 
@@ -738,15 +871,19 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     if len(owner.vms) >= owner.max_vms:
         raise HTTPException(409, f"el usuario alcanzó su límite de {owner.max_vms} VMs")
     node = get_or_404(db, Node, body.node_id) if body.node_id else pick_node(db, plan)
-    mac = "52:54:00:%02x:%02x:%02x" % tuple(secrets.token_bytes(3))
+    ip = allocate_ip(db, node) if body.assign_ip else None
+    # la MAC virtual del proveedor si la IP la tiene; si no, una aleatoria del rango de QEMU
+    mac = ip.mac if ip and ip.mac else "52:54:00:%02x:%02x:%02x" % tuple(secrets.token_bytes(3))
+    if ip and ip.mac:
+        ensure_mac_not_live(db, ip.mac)
     vm = VM(uuid=str(uuidlib.uuid4()), hostname=body.hostname, user_id=owner.id, node_id=node.id,
             plan_id=plan.id, template_id=tpl.id, mac=mac, vcpus=plan.vcpus, ram_mb=plan.ram_mb,
             disk_gb=plan.disk_gb, net_speed_mbps=plan.net_speed_mbps, cpu_percent=plan.cpu_percent,
             status="creating")
     db.add(vm)
     db.flush()
-    if body.assign_ip:
-        allocate_ip(db, node).vm_id = vm.id
+    if ip:
+        ip.vm_id = vm.id
     db.commit()
     password = body.password or secrets.token_urlsafe(12)
     t = new_task(db, vm, me, "create")

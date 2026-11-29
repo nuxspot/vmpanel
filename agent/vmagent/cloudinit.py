@@ -1,4 +1,5 @@
 """Genera la ISO NoCloud de cloud-init (user-data, meta-data, network-config)."""
+import ipaddress
 import json
 import os
 import subprocess
@@ -49,7 +50,11 @@ def build_network_config(spec: VMSpec) -> str:
         eth = {"dhcp4": False, "addresses": [f"{spec.ip}/{spec.prefix}"],
                "nameservers": {"addresses": spec.dns}}
         if spec.gateway:
-            eth["routes"] = [{"to": "default", "via": spec.gateway}]
+            route = {"to": "default", "via": spec.gateway}
+            # IPs failover/adicionales (Hetzner, OVH...) suelen ser /32 con el gateway fuera de la subred
+            if ipaddress.ip_address(spec.gateway) not in ipaddress.ip_interface(f"{spec.ip}/{spec.prefix}").network:
+                route["on-link"] = True
+            eth["routes"] = [route]
     eth["match"] = {"macaddress": spec.mac}
     eth["set-name"] = "eth0"
     return json.dumps({"version": 2, "ethernets": {"eth0": eth}}, indent=2) + "\n"

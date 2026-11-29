@@ -57,6 +57,24 @@ class IPPoolIn(BaseModel):
     dns: str = "1.1.1.1,8.8.8.8"
     first_ip: str
     last_ip: str
+    require_mac: bool = False
+
+
+class IPPoolUpdate(BaseModel):
+    name: str
+    node_id: Optional[int] = None
+    gateway: str
+    prefix: int = Field(default=24, ge=8, le=32)
+    dns: str = "1.1.1.1,8.8.8.8"
+    require_mac: bool = False
+
+
+class IPMacIn(BaseModel):
+    mac: Optional[str] = None  # None o "" = quitar
+
+
+class MacImport(BaseModel):
+    text: str = Field(max_length=500_000)
 
 
 class UserIn(BaseModel):

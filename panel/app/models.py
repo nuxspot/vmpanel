@@ -76,6 +76,8 @@ class IPPool(Base):
     gateway: Mapped[str] = mapped_column(String(64))
     prefix: Mapped[int] = mapped_column(default=24)
     dns: Mapped[str] = mapped_column(String(255), default="1.1.1.1,8.8.8.8")
+    # el proveedor exige MAC virtuales (Hetzner, OVH...): no asignar IPs que no tengan MAC
+    require_mac: Mapped[bool] = mapped_column(default=False)
     ips: Mapped[list["IPAddress"]] = relationship(back_populates="pool", cascade="all, delete-orphan")
 
 
@@ -86,6 +88,7 @@ class IPAddress(Base):
     pool_id: Mapped[int] = mapped_column(ForeignKey("ip_pools.id"))
     address: Mapped[str] = mapped_column(String(64))
     vm_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vms.id"), nullable=True)
+    mac: Mapped[Optional[str]] = mapped_column(String(17), nullable=True)  # MAC virtual del proveedor
     pool: Mapped[IPPool] = relationship(back_populates="ips")
 
 

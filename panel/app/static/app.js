@@ -19,6 +19,7 @@ async function api(method, path, body) {
   if (!res.ok) {
     let msg = data.detail;
     if (Array.isArray(msg)) msg = msg.map((d) => `${d.loc?.slice(-1)[0]}: ${d.msg}`).join("; ");
+    else if (msg && Array.isArray(msg.errors)) msg = msg.errors.join(" · ");
     throw new Error(msg || res.statusText);
   }
   return data;
@@ -247,7 +248,7 @@ async function viewVM(id) {
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
           <div>Usuario SSH</div><div class="mono">root</div>
-          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div>` : ""}
+          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
         </div></div>
         <div class="card"><h2>Reinstalar sistema operativo</h2>
           <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
@@ -597,30 +598,82 @@ const viewUsers = () => viewCrud({
   ],
 });
 
-async function viewIPs() {
+async function viewIPs(openPool) {
   const [pools, nodes] = await Promise.all([api("GET", "/admin/ippools"), api("GET", "/admin/nodes")]);
   const nodeName = (id) => (id ? nodes.find((n) => n.id === id)?.name || id : "Todos");
   shell("/admin/ips", `<div class="row between"><h1>Pools de IP</h1><button class="btn primary" id="new">+ Añadir pool</button></div>
-    <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Gateway</th><th>Uso</th><th></th></tr></thead><tbody>
+    <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Gateway</th><th>Uso</th><th>MAC virtuales</th><th></th></tr></thead><tbody>
     ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td>${esc(nodeName(p.node_id))}</td><td class="mono">${esc(p.gateway)}/${p.prefix}</td>
       <td>${p.used} / ${p.total}<div class="bar"><i style="width:${p.total ? (p.used / p.total) * 100 : 0}%"></i></div></td>
-      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-ips="${p.id}">Ver IPs</button> <button class="btn sm danger" data-del="${p.id}">Borrar</button></td></tr>`).join("")}
-    </tbody></table></div>` : `<div class="empty">Sin pools.</div>`}</div><div id="iplist"></div>`);
-  $("#new").onclick = () => formModal("Nuevo pool de IP", [
+      <td>${p.with_mac} / ${p.total} con MAC ${p.require_mac ? `<div>${badge("pending", "", "exige MAC")}</div>
+        <div class="muted" style="font-size:12px">${p.free_usable} IPs libres asignables</div>` : ""}</td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-ips="${p.id}">Ver IPs</button>
+        <button class="btn sm" data-edit="${p.id}">Editar</button> <button class="btn sm danger" data-del="${p.id}">Borrar</button></td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Sin pools.</div>`}</div><div id="iplist"></div>
+    <div class="card muted">Si tu proveedor bloquea las MAC desconocidas (Hetzner, OVH…), pide una <b>MAC virtual</b> para cada IP adicional,
+      asígnala aquí y marca el pool como «exige MAC». Las VMs usarán la MAC de su IP. Para IPs sueltas (/32) indica prefijo 32 y el gateway del proveedor.</div>`);
+  const nodeOpts = [{ value: "", label: "Todos los nodos" }, ...nodes.map((n) => ({ value: n.id, label: n.name }))];
+  const commonFields = [
     { name: "name", label: "Nombre", required: true },
-    { name: "node_id", label: "Nodo", int: true, options: [{ value: "", label: "Todos los nodos" }, ...nodes.map((n) => ({ value: n.id, label: n.name }))] },
+    { name: "node_id", label: "Nodo", int: true, options: nodeOpts },
+    { name: "gateway", label: "Gateway", required: true, placeholder: "203.0.113.1" },
+    { name: "prefix", label: "Prefijo (máscara; 32 para IPs sueltas)", type: "number", value: 24 },
+    { name: "dns", label: "DNS (separados por coma)", value: "1.1.1.1,8.8.8.8", full: true },
+    { name: "require_mac", label: "El proveedor exige MAC virtuales: no asignar IPs sin MAC", type: "checkbox" },
+  ];
+  $("#new").onclick = () => formModal("Nuevo pool de IP", [
+    commonFields[0], commonFields[1],
     { name: "first_ip", label: "Primera IP", required: true, placeholder: "203.0.113.10" },
     { name: "last_ip", label: "Última IP", required: true, placeholder: "203.0.113.50" },
-    { name: "gateway", label: "Gateway", required: true, placeholder: "203.0.113.1" },
-    { name: "prefix", label: "Prefijo (máscara)", type: "number", value: 24 },
-    { name: "dns", label: "DNS (separados por coma)", value: "1.1.1.1,8.8.8.8", full: true },
+    ...commonFields.slice(2),
   ], null, async (d) => { await api("POST", "/admin/ippools", d); closeModal(); toast("Pool creado"); route(); });
-  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Eliminar el pool y sus IPs?", async () => { await api("DELETE", `/admin/ippools/${b.dataset.del}`); route(); })));
-  document.querySelectorAll("[data-ips]").forEach((b) => (b.onclick = async () => {
-    const ips = await api("GET", `/admin/ippools/${b.dataset.ips}/ips`);
-    $("#iplist").innerHTML = `<div class="card"><h2>IPs</h2><div class="table-wrap"><table><tbody>${ips.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
-      <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : `<span class="muted">libre</span>`}</td></tr>`).join("")}</tbody></table></div></div>`;
+  document.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => {
+    const p = pools.find((x) => x.id === Number(b.dataset.edit));
+    formModal(`Editar pool «${p.name}»`, commonFields, p, async (d) => {
+      await api("PUT", `/admin/ippools/${p.id}`, d); closeModal(); toast("Guardado"); route(); });
   }));
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Eliminar el pool y sus IPs?", async () => { await api("DELETE", `/admin/ippools/${b.dataset.del}`); route(); })));
+  const showIps = async (poolId) => {
+    const p = pools.find((x) => x.id === poolId);
+    const ips = await api("GET", `/admin/ippools/${poolId}/ips`);
+    $("#iplist").innerHTML = `<div class="card"><div class="row between"><h2 style="margin:0">IPs de «${esc(p.name)}»</h2>
+        <button class="btn" id="import">Importar MACs</button></div>
+      <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>IP</th><th>MAC virtual</th><th>Servidor</th><th></th></tr></thead><tbody>
+      ${ips.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
+        <td class="mono">${i.mac ? esc(i.mac) : `<span class="muted" style="font-family:system-ui">${p.require_mac ? "sin MAC — no se asignará" : "—"}</span>`}
+          ${i.mac_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn)">⚠ la VM usa otra MAC hasta que se reinstale</div>` : ""}</td>
+        <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : `<span class="muted">libre</span>`}</td>
+        <td style="text-align:right"><button class="btn sm" data-mac="${i.id}">${i.mac ? "Cambiar MAC" : "Poner MAC"}</button></td></tr>`).join("")}
+      </tbody></table></div></div>`;
+    $("#iplist").scrollIntoView({ behavior: "smooth", block: "start" });
+    $("#import").onclick = () => {
+      const box = modal(`<h2>Importar MACs virtuales</h2>
+        <p class="muted">Una línea por IP con su MAC, tal como te la da el proveedor. Se admiten «:» o «-» y el orden «IP MAC» o «MAC IP».
+          Se aplica todo o nada: si una línea es incorrecta no se cambia ninguna.</p>
+        <textarea id="macs" rows="10" class="mono" placeholder="203.0.113.10 00:50:56:00:12:34&#10;203.0.113.11 00:50:56:00:12:35"></textarea>
+        <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-close>Cancelar</button><button class="btn primary" id="doimport">Importar</button></div>`);
+      box.querySelector("[data-close]").onclick = closeModal;
+      box.querySelector("#doimport").onclick = async () => {
+        try {
+          const r = await api("POST", `/admin/ippools/${poolId}/macs`, { text: box.querySelector("#macs").value });
+          closeModal();
+          toast(`${r.updated} MACs asignadas` + (r.pending ? ` · ${r.pending} VMs las usarán al reinstalarse` : ""));
+          await viewIPs(poolId);
+        } catch (e) { toast(e.message, true); }
+      };
+    };
+    document.querySelectorAll("[data-mac]").forEach((b) => (b.onclick = () => {
+      const ip = ips.find((x) => x.id === Number(b.dataset.mac));
+      formModal(`MAC virtual de ${ip.address}`, [{ name: "mac", label: "MAC (vacío = quitar)", placeholder: "00:50:56:00:12:34", full: true }], ip, async (d) => {
+        const r = await api("PUT", `/admin/ips/${ip.id}`, d);
+        closeModal();
+        toast(r.mac_pending ? `MAC guardada. ${ip.vm} la usará cuando se reinstale.` : "MAC guardada");
+        await viewIPs(poolId);
+      });
+    }));
+  };
+  document.querySelectorAll("[data-ips]").forEach((b) => (b.onclick = () => showIps(Number(b.dataset.ips))));
+  if (openPool) await showIps(openPool);
 }
 
 async function viewBackups() {
