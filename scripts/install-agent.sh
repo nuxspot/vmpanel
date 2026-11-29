@@ -18,7 +18,7 @@ systemctl enable --now libvirtd
 kvm-ok || echo "AVISO: KVM no disponible. Activa VT-x/AMD-V en la BIOS."
 
 echo "==> Copiando el agente a /opt/vmpanel/agent"
-install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates
+install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates /var/lib/vmpanel/backups
 install -d -m 700 /etc/vmpanel
 rm -rf /opt/vmpanel/agent
 cp -r "$SRC_DIR/agent" /opt/vmpanel/agent
@@ -35,6 +35,7 @@ VMAGENT_DRIVER=libvirt
 VMAGENT_BRIDGE=${BRIDGE}
 VMAGENT_STORAGE_DIR=/var/lib/vmpanel/disks
 VMAGENT_TEMPLATE_DIR=/var/lib/vmpanel/templates
+VMAGENT_BACKUP_DIR=/var/lib/vmpanel/backups
 ENV
   chmod 600 /etc/vmpanel/agent.env
 fi

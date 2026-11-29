@@ -48,7 +48,8 @@ const fmtBytes = (b) => {
   return b.toFixed(i ? 1 : 0) + " " + u[i];
 };
 const LABELS = { running: "encendido", stopped: "apagado", creating: "creando", reinstalling: "reinstalando", deleting: "eliminando",
-  error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin" };
+  error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin",
+  restoring: "restaurando", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
 const badge = (s, extra = "", label) => `<span class="badge ${esc(s)} ${extra}">${esc(label || LABELS[s] || s)}</span>`;
 const fmtDate = (s) => new Date(s).toLocaleString();
 
@@ -118,7 +119,7 @@ function shell(active, content) {
   if (ME.is_admin) {
     nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
       ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
-      ${link("/admin/ips", "Pools de IP")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}`;
   }
   app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
     <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
@@ -172,7 +173,7 @@ async function viewMyVMs() {
 async function viewVM(id) {
   let vm = await api("GET", `/vms/${id}?sync=true`);
   const templates = await api("GET", "/templates");
-  const busy = () => ["creating", "reinstalling", "deleting"].includes(vm.status);
+  const busy = () => ["creating", "reinstalling", "deleting", "restoring"].includes(vm.status);
 
   const render = () => {
     const locked = busy() || (vm.suspended && !ME.is_admin);
@@ -209,6 +210,17 @@ async function viewVM(id) {
       ${ME.is_admin ? `<div class="card"><h2>Administración</h2><div class="row">
         ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
         <button class="btn danger" id="delete" ${vm.status === "deleting" ? "disabled" : ""}>Eliminar servidor</button></div></div>` : ""}
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+        <div class="card"><div class="row between"><h2>Snapshots</h2><span class="muted" id="snap-count"></span></div>
+          <p class="muted" style="margin-top:0">Puntos de restauración rápidos dentro del disco. Si la VM está encendida también guardan la memoria.</p>
+          <div class="row" style="flex-wrap:nowrap"><input id="snap-desc" maxlength="200" placeholder="Descripción (p. ej. antes de actualizar)">
+          <button class="btn primary" id="snap-new" ${locked ? "disabled" : ""} style="white-space:nowrap">+ Snapshot</button></div>
+          <div id="snapshots" class="muted" style="margin-top:12px">Cargando…</div></div>
+        <div class="card"><div class="row between"><h2>Backups</h2><span class="muted" id="backup-count"></span></div>
+          <p class="muted" style="margin-top:0" id="backup-policy">Copias completas del disco, guardadas fuera de la VM.</p>
+          <button class="btn primary" id="backup-new" ${locked ? "disabled" : ""}>+ Crear backup ahora</button>
+          <div id="backups" class="muted" style="margin-top:12px">Cargando…</div></div>
+      </div>
       <div class="card"><h2>Tareas recientes</h2><div id="tasks" class="muted">Cargando…</div></div>`);
 
     document.querySelectorAll("[data-act]").forEach((b) => (b.onclick = async () => {
@@ -234,8 +246,79 @@ async function viewVM(id) {
         await api("DELETE", `/admin/vms/${id}`); toast("Eliminación en curso"); location.hash = "#/admin/vms";
       });
     }
-    loadTasks(); loadStats();
+    $("#snap-new").onclick = async () => {
+      try {
+        await api("POST", `/vms/${id}/snapshots`, { description: $("#snap-desc").value });
+        $("#snap-desc").value = ""; toast("Creando snapshot…"); refreshLists();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("#backup-new").onclick = async () => {
+      try { await api("POST", `/vms/${id}/backups`); toast("Backup en curso. Puede tardar varios minutos."); refreshLists(); }
+      catch (e) { toast(e.message, true); }
+    };
+    loadTasks(); loadStats(); refreshLists();
   };
+
+  const rowBtns = (it, readyActions) => it.status === "ready" ? readyActions
+    : it.status === "failed" ? `<button class="btn sm danger" data-del="${it.id}">Quitar</button>` : "";
+  const busyItem = (it) => ["creating", "reverting", "deleting", "pending", "running", "restoring"].includes(it.status);
+
+  async function loadSnapshots() {
+    const r = await api("GET", `/vms/${id}/snapshots`);
+    const el = $("#snapshots"); if (!el) return [];
+    $("#snap-count").textContent = `${r.items.filter((s) => s.status !== "failed").length} / ${r.max}`;
+    el.innerHTML = r.items.length ? `<table><tbody>${r.items.map((s) => `<tr>
+      <td><b>${esc(s.description || "Snapshot #" + s.id)}</b><div class="muted" style="font-size:12px">${fmtDate(s.created_at)}${s.with_memory ? " · con memoria" : ""}</div></td>
+      <td>${badge(s.status)}</td><td style="text-align:right;white-space:nowrap">${rowBtns(s,
+        `<button class="btn sm" data-revert="${s.id}">Revertir</button> <button class="btn sm danger" data-del="${s.id}">Borrar</button>`)}</td></tr>`).join("")}</tbody></table>`
+      : "Sin snapshots.";
+    el.querySelectorAll("[data-revert]").forEach((b) => (b.onclick = () => confirmBox(
+      "La VM volverá al estado del snapshot. Se perderán los cambios posteriores.", async () => {
+        await api("POST", `/vms/${id}/snapshots/${b.dataset.revert}/revert`); vm = await api("GET", `/vms/${id}`); render();
+      })));
+    el.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Borrar este snapshot?", async () => {
+      await api("DELETE", `/vms/${id}/snapshots/${b.dataset.del}`); refreshLists();
+    })));
+    return r.items;
+  }
+
+  async function loadBackups() {
+    const r = await api("GET", `/vms/${id}/backups`);
+    const el = $("#backups"); if (!el) return [];
+    $("#backup-count").textContent = `${r.items.filter((b) => b.kind === "manual" && b.status !== "failed").length} / ${r.max} manuales`;
+    $("#backup-policy").textContent = r.auto_keep
+      ? `Copias completas del disco. Backup automático diario a las ${String(r.auto_hour).padStart(2, "0")}:00; se conservan los últimos ${r.auto_keep}.`
+      : "Copias completas del disco, guardadas fuera de la VM. Tu plan no incluye backups automáticos.";
+    el.innerHTML = r.items.length ? `<table><tbody>${r.items.map((b) => `<tr>
+      <td><b>${fmtDate(b.created_at)}</b><div class="muted" style="font-size:12px">${badge(b.kind)} ${esc(b.os)}${b.size_bytes ? " · " + fmtBytes(b.size_bytes) : ""}</div>
+      ${b.status === "failed" && b.message ? `<div style="font-size:12px;color:var(--err)">${esc(b.message)}</div>` : ""}</td>
+      <td>${badge(b.status)}</td><td style="text-align:right;white-space:nowrap">${rowBtns(b,
+        `<button class="btn sm" data-restore="${b.id}">Restaurar</button> <button class="btn sm danger" data-del="${b.id}">Borrar</button>`)}</td></tr>`).join("")}</tbody></table>`
+      : "Sin backups.";
+    el.querySelectorAll("[data-restore]").forEach((b) => (b.onclick = () => confirmBox(
+      "Se apagará la VM y su disco se sustituirá por el del backup. Se perderán los datos actuales y los snapshots.", async () => {
+        await api("POST", `/vms/${id}/backups/${b.dataset.restore}/restore`); vm = await api("GET", `/vms/${id}`); render();
+      })));
+    el.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("¿Borrar este backup?", async () => {
+      await api("DELETE", `/vms/${id}/backups/${b.dataset.del}`); refreshLists();
+    })));
+    return r.items;
+  }
+
+  let listsBusy = false;
+  async function refreshLists() {
+    try {
+      const [s, b] = await Promise.all([loadSnapshots(), loadBackups()]);
+      const wasBusy = listsBusy;
+      listsBusy = [...s, ...b].some(busyItem);
+      if (wasBusy && !listsBusy) { vm = await api("GET", `/vms/${id}`); render(); return; }  // reactivar botones
+      if (listsBusy) {  // bloquear acciones mientras hay operaciones en curso (el servidor también lo impide)
+        document.querySelectorAll("[data-act], #reinstall button, #snap-new, #backup-new, [data-revert], [data-restore]")
+          .forEach((x) => (x.disabled = true));
+      }
+      loadTasks();
+    } catch (e) { /* vista cambiada */ }
+  }
 
   async function loadTasks() {
     const tasks = await api("GET", `/vms/${id}/tasks`);
@@ -264,7 +347,10 @@ async function viewVM(id) {
     if (busy()) {
       try { vm = await api("GET", `/vms/${id}`); } catch { return; }
       if (!busy()) render(); else loadTasks();
-    } else loadStats();
+    } else {
+      loadStats();
+      if (listsBusy) refreshLists();
+    }
   }, 5000));
 }
 
@@ -363,13 +449,17 @@ const viewNodes = () => viewCrud({
 const viewPlans = () => viewCrud({
   path: "/admin/plans", title: "Planes", endpoint: "/admin/plans",
   columns: [["name", "Nombre"], ["vcpus", "vCPU"], ["ram_mb", "RAM", fmtMB], ["disk_gb", "Disco", (v) => v + " GB"],
-    ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")]],
+    ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")],
+    ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")]],
   fields: () => () => [
     { name: "name", label: "Nombre", required: true }, { name: "vcpus", label: "vCPU", type: "number", value: 1 },
     { name: "ram_mb", label: "RAM (MB)", type: "number", value: 1024 }, { name: "disk_gb", label: "Disco (GB)", type: "number", value: 20 },
     { name: "net_speed_mbps", label: "Velocidad red Mbit/s (0 = sin límite)", type: "number", value: 0 },
     { name: "cpu_percent", label: "Límite CPU % (0 = sin límite)", type: "number", value: 0 },
     { name: "bandwidth_gb", label: "Transferencia mensual GB (informativo)", type: "number", value: 0 },
+    { name: "max_snapshots", label: "Máximo de snapshots", type: "number", value: 2 },
+    { name: "max_backups", label: "Máximo de backups manuales", type: "number", value: 2 },
+    { name: "auto_backups_keep", label: "Backups diarios a conservar (0 = sin backups automáticos)", type: "number", value: 0, full: true },
   ],
 });
 
@@ -422,6 +512,24 @@ async function viewIPs() {
   }));
 }
 
+async function viewBackups() {
+  const r = await api("GET", "/admin/backups");
+  const total = r.items.filter((b) => b.status === "ready").reduce((a, b) => a + b.size_bytes, 0);
+  shell("/admin/backups", `<div class="row between"><h1>Backups</h1><button class="btn" id="run">Ejecutar backups automáticos ahora</button></div>
+    <div class="grid"><div class="stat"><div class="k">Backups disponibles</div><div class="v">${r.items.filter((b) => b.status === "ready").length}</div></div>
+    <div class="stat"><div class="k">Espacio ocupado</div><div class="v">${fmtBytes(total)}</div></div>
+    <div class="stat"><div class="k">Ronda automática diaria</div><div class="v">${String(r.auto_hour).padStart(2, "0")}:00</div></div></div>
+    <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Servidor</th><th>Nodo</th><th>Tipo</th><th>Tamaño</th><th>Estado</th></tr></thead><tbody>
+    ${r.items.map((b) => `<tr><td>${fmtDate(b.created_at)}</td><td><a href="#/vm/${b.vm_id}">${esc(b.hostname)}</a></td><td>${esc(b.node)}</td>
+      <td>${badge(b.kind)}</td><td>${b.size_bytes ? fmtBytes(b.size_bytes) : "—"}</td>
+      <td>${badge(b.status)}${b.status === "failed" ? `<div class="muted" style="font-size:12px">${esc(b.message)}</div>` : ""}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Sin backups.</div>`}</div>
+    <div class="card muted">Los backups se guardan en <span class="mono">/var/lib/vmpanel/backups</span> de cada nodo. Monta ahí un NFS o un disco aparte
+      para que sobrevivan a un fallo del nodo. Los backups automáticos se configuran por plan.</div>`);
+  $("#run").onclick = async () => { await api("POST", "/admin/backups/run"); toast("Ronda de backups iniciada"); setTimeout(route, 2000); };
+  if (r.items.some((b) => ["pending", "running", "restoring", "deleting"].includes(b.status))) timers.push(setTimeout(route, 5000));
+}
+
 async function viewTasks() {
   const tasks = await api("GET", "/admin/tasks");
   shell("/admin/tasks", `<h1>Tareas</h1><div class="card">${tasks.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Acción</th><th>VM</th><th>Estado</th><th>Fecha</th><th>Mensaje</th></tr></thead><tbody>
@@ -454,6 +562,7 @@ async function route() {
     else if (h === "/admin/ips") await viewIPs();
     else if (h === "/admin/users") await viewUsers();
     else if (h === "/admin/tasks") await viewTasks();
+    else if (h === "/admin/backups") await viewBackups();
     else location.hash = "#/";
   } catch (e) { if (ME) toast(e.message, true); }
 }

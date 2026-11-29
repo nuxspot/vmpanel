@@ -35,6 +35,9 @@ class PlanIn(BaseModel):
     net_speed_mbps: int = Field(default=0, ge=0)
     cpu_percent: int = Field(default=0, ge=0)
     bandwidth_gb: int = Field(default=0, ge=0)
+    max_snapshots: int = Field(default=2, ge=0, le=50)
+    max_backups: int = Field(default=2, ge=0, le=100)
+    auto_backups_keep: int = Field(default=0, ge=0, le=60)
 
 
 class TemplateIn(BaseModel):
@@ -79,6 +82,10 @@ class VMReinstall(BaseModel):
     template_id: int
     password: Optional[str] = Field(default=None, min_length=8)
     ssh_key: Optional[str] = None
+
+
+class SnapshotCreate(BaseModel):
+    description: str = Field(default="", max_length=200)
 
 
 class VMHostname(BaseModel):

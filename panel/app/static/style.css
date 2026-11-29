@@ -45,7 +45,7 @@ tr:last-child td { border-bottom: 0; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .between { justify-content: space-between; }
 .badge { display: inline-block; padding: 2px 9px; border-radius: 20px; font-size: 12px; font-weight: 600; background: var(--border); color: var(--muted); }
-.badge.running, .badge.done { background: rgba(23,160,93,.14); color: var(--ok); }
+.badge.running, .badge.done, .badge.ready { background: rgba(23,160,93,.14); color: var(--ok); }
 .badge.stopped { background: rgba(107,116,137,.16); color: var(--muted); }
 .badge.creating, .badge.reinstalling, .badge.deleting, .badge.pending { background: rgba(217,138,6,.15); color: var(--warn); }
 .badge.error, .badge.failed, .badge.suspended, .badge.crashed { background: rgba(217,58,58,.14); color: var(--err); }

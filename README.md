@@ -26,12 +26,15 @@ en el navegador.
 - Pools de IP por nodo o globales, con asignación automática.
 - Creación de VMs con elección automática del nodo más libre.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
+- Backups automáticos diarios por plan con rotación, y vista global de backups y espacio ocupado.
 
 **Cliente**
 - Encender, reiniciar, apagar (ACPI) y forzar el apagado.
 - Consola VNC en el navegador (noVNC): Ctrl+Alt+Supr, pegar texto, pantalla completa.
 - Estadísticas de CPU, RAM, disco y red.
 - Reinstalación del SO con nueva contraseña root y clave SSH opcional.
+- **Snapshots**: puntos de restauración rápidos para volver atrás en segundos.
+- **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
 - Cambio de contraseña de la cuenta.
 
 **Seguridad**
@@ -79,6 +82,29 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 5. **Usuarios → Añadir**: crea la cuenta del cliente.
 6. **Servidores virtuales → Crear servidor**.
 
+## Snapshots y backups
+
+| | Snapshots | Backups |
+|---|---|---|
+| Qué son | Instantáneas internas qcow2 (libvirt) dentro del disco de la VM | Copia completa y comprimida del disco en `/var/lib/vmpanel/backups/<uuid>/` del nodo |
+| Con la VM encendida | Guardan también la RAM (la VM se pausa unos segundos) | En caliente con `backupBegin` de libvirt, sin parar la VM |
+| Velocidad | Segundos | Minutos (depende del tamaño del disco) |
+| Protegen de un fallo del disco o del nodo | ❌ | ✅ si el directorio de backups está en otro disco o en un NFS |
+| Al reinstalar | Se pierden | Se conservan |
+| Al restaurar un backup | Se pierden | — |
+| Límite | `max_snapshots` del plan | `max_backups` (manuales) + `auto_backups_keep` (diarios) del plan |
+
+- **Backups automáticos:** si el plan tiene `auto_backups_keep > 0`, el panel hace una ronda diaria a la hora
+  `VMPANEL_BACKUP_HOUR` (hora local del servidor del panel, por defecto las 3). Hace un backup por VM, de uno en
+  uno, y borra los automáticos más antiguos que superen el límite. Desde **Admin → Backups** se puede lanzar una ronda manual.
+- **Guardar los backups fuera del nodo:** monta un NFS o un disco aparte en `/var/lib/vmpanel/backups` antes de
+  instalar, o apunta `VMAGENT_BACKUP_DIR` a otra ruta en `/etc/vmpanel/agent.env`. Si los backups están en el mismo
+  disco que las VMs, no te protegen de que falle ese disco.
+- Mientras hay un backup, una restauración o una operación de snapshot en curso, la VM queda bloqueada para otras
+  acciones (encender, apagar, reinstalar, etc.).
+- El panel ejecuta los backups automáticos en su propio proceso. Ejecútalo con **un solo worker** de uvicorn
+  (así lo deja `install-panel.sh`); con varios workers la ronda se lanzaría varias veces.
+
 ## Desarrollo sin KVM (modo simulado)
 
 ```bash
@@ -102,10 +128,13 @@ La documentación de la API está en `/api/docs`.
 | `VMPANEL_COOKIE_SECURE` | `true` | Pon `false` solo si sirves el panel por HTTP |
 | `VMPANEL_AGENT_TLS_VERIFY` | `true` | Para nodos sin certificado guardado: `true`, `false` o la ruta a un CA bundle |
 | `VMPANEL_NOVNC_DIR` | `/usr/share/novnc` | Ruta de noVNC (`apt install novnc`) |
+| `VMPANEL_BACKUP_HOUR` | `3` | Hora local (0-23) de la ronda diaria de backups automáticos |
+| `VMPANEL_BACKUP_SCHEDULER` | `true` | Pon `false` para desactivar los backups automáticos |
 | `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
 | `VMAGENT_STORAGE_DIR` / `VMAGENT_TEMPLATE_DIR` | `/var/lib/vmpanel/{disks,templates}` | Discos de las VMs e imágenes base |
+| `VMAGENT_BACKUP_DIR` | `/var/lib/vmpanel/backups` | Destino de los backups (mejor en otro disco o en un NFS) |
 
 ## Limitaciones actuales y siguientes pasos
 
@@ -113,7 +142,9 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 
 - [ ] Cola de tareas persistente (Celery/RQ). Ahora las tareas corren en hilos: si el panel se reinicia
       durante una creación, la tarea se marca como fallida y la VM queda en `error` (se puede reinstalar).
-- [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2), snapshots y backups programados.
+- [x] Snapshots y backups (manuales y automáticos con rotación).
+- [ ] Backups remotos (S3/SFTP), backups incrementales y descarga de backups por el cliente.
+- [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
 - [ ] Contador de tráfico mensual y suspensión automática al superar el límite.
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.

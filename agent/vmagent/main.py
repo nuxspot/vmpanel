@@ -2,6 +2,9 @@
 import asyncio
 import hmac
 import re
+import threading
+import time
+import uuid as uuidlib
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
@@ -10,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from . import config
 from .drivers import get_driver
-from .drivers.base import DriverError, VMSpec
+from .drivers.base import BusyError, DriverError, VMSpec, vm_lock
 
 app = FastAPI(title="VMPanel Agent", docs_url=None, redoc_url=None)
 driver = get_driver()
@@ -55,8 +58,47 @@ class CreateVM(BaseModel):
 def _run(fn, *a):
     try:
         return fn(*a)
+    except BusyError as e:
+        raise HTTPException(409, str(e))
     except DriverError as e:
         raise HTTPException(400, str(e))
+
+
+def _locked(uuid, fn, *a):
+    """Ejecuta fn con el lock de la VM (operaciones que tocan el disco)."""
+    def inner():
+        with vm_lock(uuid):
+            return fn(*a)
+    return _run(inner)
+
+
+# ---- trabajos largos (backups/restauraciones): el panel los consulta con GET /jobs/{id} ----
+JOBS: dict[str, dict] = {}
+
+
+def start_job(uuid: str, fn, *args) -> str:
+    lock_cm = vm_lock(uuid)
+    try:
+        lock_cm.__enter__()  # falla al instante si la VM está ocupada
+    except BusyError as e:
+        raise HTTPException(409, str(e))
+    job_id = uuidlib.uuid4().hex
+    JOBS[job_id] = {"status": "running", "started": time.time()}
+
+    def worker():
+        try:
+            JOBS[job_id].update(status="done", result=fn(*args))
+        except Exception as e:  # noqa: BLE001
+            JOBS[job_id].update(status="failed", error=str(e))
+        finally:
+            lock_cm.__exit__(None, None, None)
+            JOBS[job_id]["finished"] = time.time()
+            # limpieza de trabajos antiguos
+            for k in [k for k, v in JOBS.items() if v.get("finished", time.time()) < time.time() - 86400]:
+                JOBS.pop(k, None)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return job_id
 
 
 @app.get("/health", dependencies=[Depends(auth)])
@@ -72,7 +114,7 @@ async def templates():
 @app.post("/vms", dependencies=[Depends(auth)])
 async def create_vm(body: CreateVM):
     valid_uuid(body.uuid)
-    await run_in_threadpool(_run, driver.create, VMSpec(**body.model_dump()))
+    await run_in_threadpool(_locked, body.uuid, driver.create, VMSpec(**body.model_dump()))
     return {"ok": True}
 
 
@@ -81,7 +123,63 @@ async def reinstall_vm(uuid: str, body: CreateVM):
     valid_uuid(uuid)
     if body.uuid != uuid:
         raise HTTPException(400, "uuid no coincide")
-    await run_in_threadpool(_run, driver.reinstall, VMSpec(**body.model_dump()))
+    await run_in_threadpool(_locked, uuid, driver.reinstall, VMSpec(**body.model_dump()))
+    return {"ok": True}
+
+
+class SnapshotIn(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    description: str = Field(default="", max_length=200)
+
+
+class RestoreIn(BaseModel):
+    disk_gb: int = Field(ge=1)
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(auth)])
+async def job_status(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "trabajo desconocido (¿se reinició el agente?)")
+    return job
+
+
+@app.get("/vms/{uuid}/snapshots", dependencies=[Depends(auth)])
+async def snapshot_list(uuid: str):
+    return await run_in_threadpool(_run, driver.snapshot_list, valid_uuid(uuid))
+
+
+@app.post("/vms/{uuid}/snapshots", dependencies=[Depends(auth)])
+async def snapshot_create(uuid: str, body: SnapshotIn):
+    await run_in_threadpool(_locked, valid_uuid(uuid), driver.snapshot_create, uuid, body.name, body.description)
+    return {"ok": True}
+
+
+@app.post("/vms/{uuid}/snapshots/{name}/revert", dependencies=[Depends(auth)])
+async def snapshot_revert(uuid: str, name: str):
+    await run_in_threadpool(_locked, valid_uuid(uuid), driver.snapshot_revert, uuid, name)
+    return {"ok": True}
+
+
+@app.delete("/vms/{uuid}/snapshots/{name}", dependencies=[Depends(auth)])
+async def snapshot_delete(uuid: str, name: str):
+    await run_in_threadpool(_locked, valid_uuid(uuid), driver.snapshot_delete, uuid, name)
+    return {"ok": True}
+
+
+@app.post("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
+async def backup_create(uuid: str, backup_id: int):
+    return {"job_id": start_job(valid_uuid(uuid), driver.backup_create, uuid, backup_id)}
+
+
+@app.post("/vms/{uuid}/backups/{backup_id}/restore", dependencies=[Depends(auth)])
+async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
+    return {"job_id": start_job(valid_uuid(uuid), driver.backup_restore, uuid, backup_id, body.disk_gb)}
+
+
+@app.delete("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
+async def backup_delete(uuid: str, backup_id: int):
+    await run_in_threadpool(_locked, valid_uuid(uuid), driver.backup_delete, uuid, backup_id)
     return {"ok": True}
 
 
@@ -97,7 +195,7 @@ async def vm_action(uuid: str, action: str):
 @app.delete("/vms/{uuid}", dependencies=[Depends(auth)])
 async def delete_vm(uuid: str):
     valid_uuid(uuid)
-    await run_in_threadpool(_run, driver.delete, uuid)
+    await run_in_threadpool(_locked, uuid, driver.delete, uuid)
     return {"ok": True}
 
 

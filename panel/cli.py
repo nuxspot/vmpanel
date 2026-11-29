@@ -7,13 +7,13 @@ import sys
 
 from sqlalchemy import select
 
-from app.db import Base, SessionLocal, engine
+from app.db import SessionLocal, migrate
 from app.models import User
 from app.security import hash_password
 
 
 def create_admin(email: str):
-    Base.metadata.create_all(engine)
+    migrate()
     pw = getpass.getpass("Contraseña: ")
     if len(pw) < 8 or pw != getpass.getpass("Repetir: "):
         sys.exit("Las contraseñas no coinciden o tienen menos de 8 caracteres")

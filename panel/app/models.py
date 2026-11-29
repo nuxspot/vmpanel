@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -48,6 +48,9 @@ class Plan(Base):
     net_speed_mbps: Mapped[int] = mapped_column(default=0)
     cpu_percent: Mapped[int] = mapped_column(default=0)
     bandwidth_gb: Mapped[int] = mapped_column(default=0)  # informativo (0 = ilimitado)
+    max_snapshots: Mapped[int] = mapped_column(default=2)
+    max_backups: Mapped[int] = mapped_column(default=2)        # backups manuales
+    auto_backups_keep: Mapped[int] = mapped_column(default=0)  # backups diarios a conservar (0 = desactivado)
 
 
 class OSTemplate(Base):
@@ -103,6 +106,40 @@ class VM(Base):
     plan: Mapped[Optional[Plan]] = relationship()
     template: Mapped[Optional[OSTemplate]] = relationship()
     ips: Mapped[list[IPAddress]] = relationship()
+    snapshots: Mapped[list["Snapshot"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
+                                                       order_by="Snapshot.id.desc()")
+    backups: Mapped[list["Backup"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
+                                                   order_by="Backup.id.desc()")
+
+
+class Snapshot(Base):
+    __tablename__ = "snapshots"
+    __table_args__ = {"sqlite_autoincrement": True}  # IDs nunca reutilizados (nombran archivos en el nodo)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    vm_id: Mapped[int] = mapped_column(ForeignKey("vms.id"), index=True)
+    name: Mapped[str] = mapped_column(String(64))  # nombre en libvirt
+    description: Mapped[str] = mapped_column(String(200), default="")
+    with_memory: Mapped[bool] = mapped_column(default=False)
+    # creating | ready | reverting | deleting | failed
+    status: Mapped[str] = mapped_column(String(20), default="creating")
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    vm: Mapped["VM"] = relationship(back_populates="snapshots")
+
+
+class Backup(Base):
+    __tablename__ = "backups"
+    __table_args__ = {"sqlite_autoincrement": True}  # IDs nunca reutilizados (nombran archivos en el nodo)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    vm_id: Mapped[int] = mapped_column(ForeignKey("vms.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10), default="manual")  # manual | auto
+    # pending | running | ready | restoring | deleting | failed
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    os_name: Mapped[str] = mapped_column(String(100), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    vm: Mapped["VM"] = relationship(back_populates="backups")
 
 
 class Task(Base):

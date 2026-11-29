@@ -1,5 +1,6 @@
 """Cliente HTTP hacia los agentes de nodo."""
 import ssl
+import time
 
 import httpx
 
@@ -8,6 +9,10 @@ from .models import Node
 
 
 class AgentError(Exception):
+    pass
+
+
+class AgentNotFound(AgentError):
     pass
 
 
@@ -44,8 +49,32 @@ def call(node: Node, method: str, path: str, json=None, timeout=30.0):
             detail = r.json().get("detail", r.text)
         except ValueError:
             detail = r.text
-        raise AgentError(f"nodo {node.name}: {detail}")
+        cls = AgentNotFound if r.status_code == 404 else AgentError
+        raise cls(f"nodo {node.name}: {detail}")
     return r.json()
+
+
+def wait_job(node: Node, job_id: str, timeout: float = 12 * 3600, interval: float = 3.0):
+    """Espera a que termine un trabajo largo del agente (backup/restauración)."""
+    deadline = time.monotonic() + timeout
+    errors = 0
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        try:
+            job = call(node, "GET", f"/jobs/{job_id}", timeout=15)
+            errors = 0
+        except AgentNotFound:
+            raise
+        except AgentError:
+            errors += 1  # cortes breves de red: reintentar unas cuantas veces
+            if errors >= 20:
+                raise
+            continue
+        if job["status"] == "done":
+            return job.get("result") or {}
+        if job["status"] == "failed":
+            raise AgentError(f"nodo {node.name}: {job.get('error')}")
+    raise AgentError("tiempo de espera agotado")
 
 
 def ws_url(node: Node, path: str) -> str:

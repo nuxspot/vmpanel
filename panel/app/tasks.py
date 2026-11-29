@@ -6,7 +6,9 @@ from sqlalchemy import update
 
 from . import agent_client
 from .db import SessionLocal
-from .models import VM, IPAddress, Task
+from datetime import datetime, timezone
+
+from .models import VM, Backup, IPAddress, Snapshot, Task
 
 log = logging.getLogger("vmpanel.tasks")
 
@@ -29,7 +31,12 @@ def _set_task(db, task_id, status, message=""):
     db.commit()
 
 
-def _run(task_id: int, vm_id: int, fn):
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def run(task_id: int, vm_id: int, fn, on_fail=None):
+    """Ejecuta fn(db, vm) registrando el resultado en la tarea. on_fail(db, error) limpia estados."""
     db = SessionLocal()
     try:
         _set_task(db, task_id, "running")
@@ -40,15 +47,17 @@ def _run(task_id: int, vm_id: int, fn):
         log.exception("tarea %s falló", task_id)
         db.rollback()
         vm = db.get(VM, vm_id)
-        if vm and vm.status in ("creating", "reinstalling", "deleting"):
+        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring"):
             vm.status = "error"
+        if on_fail:
+            on_fail(db, e)
         _set_task(db, task_id, "failed", str(e))
     finally:
         db.close()
 
 
-def start(task_id: int, vm_id: int, fn):
-    threading.Thread(target=_run, args=(task_id, vm_id, fn), daemon=True).start()
+def start(task_id: int, vm_id: int, fn, on_fail=None):
+    threading.Thread(target=run, args=(task_id, vm_id, fn, on_fail), daemon=True).start()
 
 
 # ---- operaciones ----
@@ -65,6 +74,7 @@ def do_reinstall(password, ssh_key):
         agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/reinstall",
                           build_spec(vm, password, ssh_key), timeout=900)
         vm.status = "running"
+        vm.snapshots.clear()  # el disco nuevo no tiene los snapshots anteriores
         db.commit()
     return fn
 
@@ -77,3 +87,93 @@ def do_delete():
         db.delete(vm)
         db.commit()
     return fn
+
+
+# ---- snapshots ----
+def _set(model, obj_id, **values):
+    def on_fail(db, err):
+        obj = db.get(model, obj_id)
+        if obj:
+            for k, v in values.items():
+                setattr(obj, k, str(err) if v is ERROR else v)
+            db.commit()
+    return on_fail
+
+
+ERROR = object()  # marcador: guardar el mensaje de error en ese campo
+
+
+def do_snapshot_create(snap_id):
+    def fn(db, vm: VM):
+        snap = db.get(Snapshot, snap_id)
+        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots",
+                          {"name": snap.name, "description": snap.description}, timeout=600)
+        snap.status = "ready"
+        db.commit()
+    return fn, _set(Snapshot, snap_id, status="failed")
+
+
+def do_snapshot_revert(snap_id):
+    def fn(db, vm: VM):
+        snap = db.get(Snapshot, snap_id)
+        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots/{snap.name}/revert", timeout=600)
+        snap.status, vm.status = "ready", "running"
+        db.commit()
+    return fn, _set(Snapshot, snap_id, status="ready")
+
+
+def do_snapshot_delete(snap_id):
+    def fn(db, vm: VM):
+        snap = db.get(Snapshot, snap_id)
+        agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/snapshots/{snap.name}", timeout=600)
+        db.delete(snap)
+        db.commit()
+    return fn, _set(Snapshot, snap_id, status="ready")
+
+
+# ---- backups ----
+def do_backup_create(backup_id):
+    def fn(db, vm: VM):
+        b = db.get(Backup, backup_id)
+        b.status = "running"
+        db.commit()
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}")["job_id"]
+        res = agent_client.wait_job(vm.node, job)
+        b.status, b.size_bytes, b.finished_at = "ready", res.get("size_bytes", 0), utcnow()
+        db.commit()
+        if b.kind == "auto":
+            rotate_auto_backups(db, vm)
+    return fn, _set(Backup, backup_id, status="failed", message=ERROR)
+
+
+def do_backup_restore(backup_id):
+    def fn(db, vm: VM):
+        b = db.get(Backup, backup_id)
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore",
+                                {"disk_gb": vm.disk_gb})["job_id"]
+        agent_client.wait_job(vm.node, job)
+        b.status, vm.status = "ready", "running"
+        vm.snapshots.clear()  # los snapshots internos se pierden al sustituir el disco
+        db.commit()
+    return fn, _set(Backup, backup_id, status="ready")
+
+
+def do_backup_delete(backup_id, prev_status="ready"):
+    def fn(db, vm: VM):
+        b = db.get(Backup, backup_id)
+        agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/backups/{b.id}", timeout=300)
+        db.delete(b)
+        db.commit()
+    return fn, _set(Backup, backup_id, status=prev_status)
+
+
+def rotate_auto_backups(db, vm: VM):
+    keep = vm.plan.auto_backups_keep if vm.plan else 0
+    autos = [b for b in vm.backups if b.kind == "auto" and b.status == "ready"]
+    for old in sorted(autos, key=lambda b: b.id, reverse=True)[keep:]:
+        try:
+            agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/backups/{old.id}", timeout=300)
+            db.delete(old)
+            db.commit()
+        except agent_client.AgentError:
+            log.exception("no se pudo rotar el backup %s", old.id)

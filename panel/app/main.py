@@ -3,7 +3,10 @@ import ipaddress
 import logging
 import os
 import secrets
+import threading
+import time
 import uuid as uuidlib
+from datetime import datetime, timedelta, timezone
 
 import websockets
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
@@ -14,15 +17,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import agent_client, config, tasks
-from .db import Base, SessionLocal, engine, get_db
-from .models import VM, IPAddress, IPPool, Node, OSTemplate, Plan, Task, User
-from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, PlanIn, TemplateIn, UserIn,
-                      VMAction, VMCreate, VMHostname, VMReinstall)
+from .db import SessionLocal, engine, get_db, migrate
+from .models import VM, Backup, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot, Task, User
+from .schemas import (ChangePassword, IPPoolIn, Login, NodeIn, PlanIn, SnapshotCreate, TemplateIn,
+                      UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
 
 logging.basicConfig(level=logging.INFO)
-Base.metadata.create_all(engine)
+migrate()
 app = FastAPI(title="VMPanel", docs_url="/api/docs", redoc_url=None)
 
 
@@ -34,21 +37,37 @@ def recover_interrupted():
             t.status, t.message = "failed", "interrumpida por reinicio del panel"
         for vm in db.scalars(select(VM).where(VM.status.in_(BUSY))):
             vm.status = "error"
+        for s in db.scalars(select(Snapshot).where(Snapshot.status.in_(SNAP_BUSY))):
+            s.status = "failed" if s.status == "creating" else "ready"
+        for b in db.scalars(select(Backup).where(Backup.status.in_(BACKUP_BUSY))):
+            if b.status in ("pending", "running"):
+                b.status, b.message = "failed", "interrumpido por reinicio del panel"
+            else:
+                b.status = "ready"
         db.commit()
     finally:
         db.close()
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-BUSY = ("creating", "reinstalling", "deleting")
+BUSY = ("creating", "reinstalling", "deleting", "restoring")
+SNAP_BUSY = ("creating", "reverting", "deleting")
+BACKUP_BUSY = ("pending", "running", "restoring", "deleting")
 recover_interrupted()
 
 
 # ================= serialización =================
+def iso(dt):
+    """Las fechas se guardan en UTC; SQLite las devuelve sin zona: se marca explícitamente."""
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def vm_out(vm: VM, admin=False):
     d = {"id": vm.id, "uuid": vm.uuid, "hostname": vm.hostname, "status": vm.status,
          "suspended": vm.suspended, "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
          "plan": vm.plan.name if vm.plan else None, "os": vm.template.name if vm.template else None,
-         "template_id": vm.template_id, "created_at": vm.created_at.isoformat(),
+         "template_id": vm.template_id, "created_at": iso(vm.created_at),
          "gateway": vm.ips[0].pool.gateway if vm.ips else None}
     if admin:
         d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac)
@@ -57,7 +76,20 @@ def vm_out(vm: VM, admin=False):
 
 def task_out(t: Task):
     return {"id": t.id, "vm_id": t.vm_id, "action": t.action, "status": t.status, "message": t.message,
-            "created_at": t.created_at.isoformat(), "updated_at": t.updated_at.isoformat()}
+            "created_at": iso(t.created_at), "updated_at": iso(t.updated_at)}
+
+
+def snap_out(s: Snapshot):
+    return {"id": s.id, "description": s.description, "status": s.status,
+            "with_memory": s.with_memory, "created_at": iso(s.created_at)}
+
+
+def backup_out(b: Backup, admin=False):
+    d = {"id": b.id, "kind": b.kind, "status": b.status, "size_bytes": b.size_bytes, "os": b.os_name,
+         "message": b.message, "created_at": iso(b.created_at), "finished_at": iso(b.finished_at)}
+    if admin:
+        d.update(vm_id=b.vm_id, hostname=b.vm.hostname, node=b.vm.node.name)
+    return d
 
 
 def row(obj, *fields):
@@ -65,7 +97,8 @@ def row(obj, *fields):
 
 
 NODE_F = ("id", "name", "api_url", "bridge", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb", "disk_limit_gb")
-PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb")
+PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
+          "max_snapshots", "max_backups", "auto_backups_keep")
 TPL_F = ("id", "name", "filename", "enabled")
 
 
@@ -126,9 +159,20 @@ def own_vm(db: Session, vm_id: int, user: User) -> VM:
     return vm
 
 
-def ensure_operable(vm: VM, user: User):
+def lock_reason(vm: VM) -> str | None:
     if vm.status in BUSY:
-        raise HTTPException(409, f"la VM está ocupada ({vm.status})")
+        return f"la VM está ocupada ({vm.status})"
+    if any(b.status in BACKUP_BUSY for b in vm.backups):
+        return "hay un backup o restauración en curso"
+    if any(s.status in SNAP_BUSY for s in vm.snapshots):
+        return "hay una operación de snapshot en curso"
+    return None
+
+
+def ensure_operable(vm: VM, user: User):
+    reason = lock_reason(vm)
+    if reason:
+        raise HTTPException(409, reason)
     if vm.suspended and not user.is_admin:
         raise HTTPException(403, "VM suspendida, contacta con soporte")
 
@@ -212,6 +256,135 @@ def vm_tasks(vm_id: int, user: User = Depends(current_user), db: Session = Depen
     vm = own_vm(db, vm_id, user)
     return [task_out(t) for t in db.scalars(select(Task).where(Task.vm_id == vm.id)
                                             .order_by(Task.id.desc()).limit(20))]
+
+
+# ---- snapshots ----
+def plan_limit(vm: VM, attr: str) -> int:
+    return getattr(vm.plan, attr) if vm.plan else 0
+
+
+@app.get("/api/vms/{vm_id}/snapshots")
+def list_snapshots(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    return {"items": [snap_out(s) for s in vm.snapshots], "max": plan_limit(vm, "max_snapshots")}
+
+
+@app.post("/api/vms/{vm_id}/snapshots")
+def create_snapshot(vm_id: int, body: SnapshotCreate, user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    ensure_operable(vm, user)
+    used = sum(1 for s in vm.snapshots if s.status != "failed")
+    if not user.is_admin and used >= plan_limit(vm, "max_snapshots"):
+        raise HTTPException(409, f"límite de snapshots alcanzado ({plan_limit(vm, 'max_snapshots')}); borra uno antes")
+    snap = Snapshot(vm_id=vm.id, name="pending", description=body.description.strip(),
+                    with_memory=vm.status == "running")
+    db.add(snap)
+    db.flush()
+    snap.name = f"snap-{snap.id}"
+    db.commit()
+    t = new_task(db, vm, user, "snapshot")
+    tasks.start(t.id, vm.id, *tasks.do_snapshot_create(snap.id))
+    return snap_out(snap)
+
+
+def own_snapshot(db, vm_id, snap_id, user):
+    vm = own_vm(db, vm_id, user)
+    snap = db.get(Snapshot, snap_id)
+    if not snap or snap.vm_id != vm.id:
+        raise HTTPException(404, "snapshot no encontrado")
+    return vm, snap
+
+
+@app.post("/api/vms/{vm_id}/snapshots/{snap_id}/revert")
+def revert_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm, snap = own_snapshot(db, vm_id, snap_id, user)
+    ensure_operable(vm, user)
+    if snap.status != "ready":
+        raise HTTPException(409, "el snapshot no está listo")
+    snap.status, vm.status = "reverting", "restoring"
+    db.commit()
+    t = new_task(db, vm, user, "snapshot-revert")
+    tasks.start(t.id, vm.id, *tasks.do_snapshot_revert(snap.id))
+    return {"task_id": t.id}
+
+
+@app.delete("/api/vms/{vm_id}/snapshots/{snap_id}")
+def delete_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm, snap = own_snapshot(db, vm_id, snap_id, user)
+    if snap.status == "failed":  # nunca llegó a existir en el nodo
+        db.delete(snap)
+        db.commit()
+        return {"ok": True}
+    ensure_operable(vm, user)
+    snap.status = "deleting"
+    db.commit()
+    t = new_task(db, vm, user, "snapshot-delete")
+    tasks.start(t.id, vm.id, *tasks.do_snapshot_delete(snap.id))
+    return {"task_id": t.id}
+
+
+# ---- backups ----
+@app.get("/api/vms/{vm_id}/backups")
+def list_backups(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    return {"items": [backup_out(b) for b in vm.backups], "max": plan_limit(vm, "max_backups"),
+            "auto_keep": plan_limit(vm, "auto_backups_keep"), "auto_hour": config.BACKUP_HOUR}
+
+
+def queue_backup(db, vm: VM, user: User | None, kind: str) -> tuple[Backup, Task]:
+    b = Backup(vm_id=vm.id, kind=kind, status="pending", os_name=vm.template.name if vm.template else "")
+    db.add(b)
+    db.commit()
+    t = Task(vm_id=vm.id, user_id=user.id if user else None, action="backup" if kind == "manual" else "auto-backup")
+    db.add(t)
+    db.commit()
+    return b, t
+
+
+@app.post("/api/vms/{vm_id}/backups")
+def create_backup(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    ensure_operable(vm, user)
+    used = sum(1 for b in vm.backups if b.kind == "manual" and b.status != "failed")
+    if not user.is_admin and used >= plan_limit(vm, "max_backups"):
+        raise HTTPException(409, f"límite de backups manuales alcanzado ({plan_limit(vm, 'max_backups')}); borra uno antes")
+    b, t = queue_backup(db, vm, user, "manual")
+    tasks.start(t.id, vm.id, *tasks.do_backup_create(b.id))
+    return backup_out(b)
+
+
+def own_backup(db, vm_id, backup_id, user):
+    vm = own_vm(db, vm_id, user)
+    b = db.get(Backup, backup_id)
+    if not b or b.vm_id != vm.id:
+        raise HTTPException(404, "backup no encontrado")
+    return vm, b
+
+
+@app.post("/api/vms/{vm_id}/backups/{backup_id}/restore")
+def restore_backup(vm_id: int, backup_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm, b = own_backup(db, vm_id, backup_id, user)
+    ensure_operable(vm, user)
+    if b.status != "ready":
+        raise HTTPException(409, "el backup no está listo")
+    b.status, vm.status = "restoring", "restoring"
+    db.commit()
+    t = new_task(db, vm, user, "backup-restore")
+    tasks.start(t.id, vm.id, *tasks.do_backup_restore(b.id))
+    return {"task_id": t.id}
+
+
+@app.delete("/api/vms/{vm_id}/backups/{backup_id}")
+def delete_backup(vm_id: int, backup_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm, b = own_backup(db, vm_id, backup_id, user)
+    ensure_operable(vm, user)
+    prev = b.status
+    b.status = "deleting"
+    db.commit()
+    t = new_task(db, vm, user, "backup-delete")
+    tasks.start(t.id, vm.id, *tasks.do_backup_delete(b.id, prev))
+    return {"task_id": t.id}
 
 
 @app.get("/api/templates")
@@ -565,6 +738,9 @@ def admin_delete_vm(vm_id: int, me: User = Depends(admin_user), db: Session = De
     vm = get_or_404(db, VM, vm_id)
     if vm.status == "deleting":
         raise HTTPException(409, "ya se está eliminando")
+    reason = lock_reason(vm)
+    if reason and vm.status != "error":
+        raise HTTPException(409, reason)
     vm.status = "deleting"
     db.commit()
     t = new_task(db, vm, me, "delete")
@@ -595,6 +771,19 @@ def admin_unsuspend(vm_id: int, me: User = Depends(admin_user), db: Session = De
     return vm_out(vm, True)
 
 
+@app.get("/api/admin/backups", dependencies=admin)
+def admin_backups(db: Session = Depends(get_db)):
+    items = db.scalars(select(Backup).order_by(Backup.id.desc()).limit(300))
+    return {"items": [backup_out(b, True) for b in items], "auto_hour": config.BACKUP_HOUR}
+
+
+@app.post("/api/admin/backups/run", dependencies=admin)
+def admin_run_auto_backups():
+    """Lanza ya la ronda de backups automáticos (normalmente diaria)."""
+    threading.Thread(target=run_auto_backups, daemon=True).start()
+    return {"ok": True}
+
+
 @app.get("/api/admin/tasks", dependencies=admin)
 def admin_tasks(db: Session = Depends(get_db)):
     return [task_out(t) for t in db.scalars(select(Task).order_by(Task.id.desc()).limit(100))]
@@ -607,6 +796,55 @@ def admin_options(db: Session = Depends(get_db)):
             "plans": [row(p, *PLAN_F) for p in db.scalars(select(Plan))],
             "templates": [row(t, "id", "name") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))],
             "nodes": [row(n, "id", "name") for n in db.scalars(select(Node).where(Node.enabled))]}
+
+
+# ================= backups automáticos =================
+_auto_lock = threading.Lock()
+
+
+def run_auto_backups():
+    """Un backup por VM con backups automáticos en su plan, de uno en uno para no saturar los discos."""
+    if not _auto_lock.acquire(blocking=False):
+        return  # ya hay una ronda en marcha
+    try:
+        db = SessionLocal()
+        try:
+            cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=20)
+            ids = [vm.id for vm in db.scalars(select(VM).join(Plan).where(Plan.auto_backups_keep > 0))]
+        finally:
+            db.close()
+        for vm_id in ids:
+            db = SessionLocal()
+            try:
+                vm = db.get(VM, vm_id)
+                if vm is None or vm.status == "error":
+                    continue
+                if any(b.kind == "auto" and b.created_at.replace(tzinfo=None) > cutoff for b in vm.backups):
+                    continue  # ya tiene el de hoy (o falló hoy: se reintenta mañana)
+                if lock_reason(vm):
+                    logging.info("backup automático de %s pospuesto: %s", vm.hostname, lock_reason(vm))
+                    continue
+                b, t = queue_backup(db, vm, None, "auto")
+                backup_id, task_id = b.id, t.id
+            finally:
+                db.close()
+            tasks.run(task_id, vm_id, *tasks.do_backup_create(backup_id))
+    finally:
+        _auto_lock.release()
+
+
+def auto_backup_loop():
+    while True:
+        try:
+            if datetime.now().hour == config.BACKUP_HOUR:
+                run_auto_backups()
+        except Exception:  # noqa: BLE001
+            logging.exception("error en backups automáticos")
+        time.sleep(60)
+
+
+if config.BACKUP_SCHEDULER:
+    threading.Thread(target=auto_backup_loop, daemon=True, name="auto-backups").start()
 
 
 # ================= frontend =================

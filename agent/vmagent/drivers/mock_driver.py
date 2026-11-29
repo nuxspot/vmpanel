@@ -6,7 +6,7 @@ import threading
 import time
 
 from .. import config
-from .base import DriverError, VMSpec
+from .base import DriverError, VMSpec, check_snap_name
 
 _lock = threading.Lock()
 STATE_FILE = os.environ.get("VMAGENT_MOCK_STATE", "/tmp/vmagent-mock.json")
@@ -42,8 +42,15 @@ class MockDriver:
             self._save(d)
 
     def reinstall(self, spec: VMSpec):
+        with _lock:
+            d = self._load()
+            backups = d.get(spec.uuid, {}).get("backups", {})
         self.delete(spec.uuid)
         self.create(spec)
+        with _lock:
+            d = self._load()
+            d[spec.uuid]["backups"] = backups  # los backups sobreviven a la reinstalación
+            self._save(d)
 
     def action(self, uuid, action):
         with _lock:
@@ -53,7 +60,7 @@ class MockDriver:
             d[uuid]["state"] = {"start": "running", "reboot": "running"}.get(action, "stopped")
             self._save(d)
 
-    def delete(self, uuid):
+    def delete(self, uuid, purge_backups=True):
         with _lock:
             d = self._load()
             d.pop(uuid, None)
@@ -80,3 +87,68 @@ class MockDriver:
                 "ram_used_mb": int(v["ram_mb"] * random.uniform(0.2, 0.7)), "ram_total_mb": v["ram_mb"],
                 "disk_read_bytes": random.randint(10**8, 10**10), "disk_write_bytes": random.randint(10**8, 10**10),
                 "net_rx_bytes": random.randint(10**8, 10**11), "net_tx_bytes": random.randint(10**8, 10**10)}
+
+    # ---- snapshots / backups simulados ----
+    def _vm(self, d, uuid):
+        if uuid not in d:
+            raise DriverError("VM no encontrada en el nodo")
+        return d[uuid]
+
+    def snapshot_list(self, uuid):
+        v = self._vm(self._load(), uuid)
+        return list(v.get("snapshots", {}).values())
+
+    def snapshot_create(self, uuid, name, description=""):
+        check_snap_name(name)
+        time.sleep(1)
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            v.setdefault("snapshots", {})[name] = {
+                "name": name, "description": description, "created": int(time.time()),
+                "state": "running" if v["state"] == "running" else "shutoff"}
+            self._save(d)
+
+    def snapshot_revert(self, uuid, name):
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            if name not in v.get("snapshots", {}):
+                raise DriverError("snapshot no encontrado")
+            v["state"] = "running"
+            self._save(d)
+
+    def snapshot_delete(self, uuid, name):
+        with _lock:
+            d = self._load()
+            self._vm(d, uuid).get("snapshots", {}).pop(name, None)
+            self._save(d)
+
+    def backup_create(self, uuid, backup_id):
+        if os.environ.get("VMAGENT_MOCK_BACKUP_FAIL"):
+            raise DriverError("fallo simulado de backup")
+        time.sleep(3)
+        size = random.randint(400, 2500) * 1024**2
+        with _lock:
+            d = self._load()
+            self._vm(d, uuid).setdefault("backups", {})[str(backup_id)] = size
+            self._save(d)
+        return {"size_bytes": size}
+
+    def backup_restore(self, uuid, backup_id, disk_gb):
+        time.sleep(3)
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            if str(backup_id) not in v.get("backups", {}):
+                raise DriverError("el archivo de backup no existe en el nodo")
+            v["snapshots"] = {}
+            v["state"] = "running"
+            self._save(d)
+
+    def backup_delete(self, uuid, backup_id):
+        with _lock:
+            d = self._load()
+            if uuid in d:
+                d[uuid].get("backups", {}).pop(str(backup_id), None)
+                self._save(d)

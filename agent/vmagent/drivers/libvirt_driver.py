@@ -1,6 +1,7 @@
 """Driver KVM vía libvirt. Discos qcow2 en STORAGE_DIR, plantillas cloud en TEMPLATE_DIR."""
 import os
 import re
+import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -10,7 +11,7 @@ import libvirt  # python3-libvirt
 
 from .. import config
 from ..cloudinit import build_seed_iso
-from .base import DriverError, VMSpec
+from .base import DriverError, VMSpec, backup_path, check_snap_name, qemu_img, virtual_size
 
 STATE_NAMES = {
     libvirt.VIR_DOMAIN_NOSTATE: "unknown", libvirt.VIR_DOMAIN_RUNNING: "running",
@@ -29,6 +30,7 @@ class LibvirtDriver:
     def __init__(self):
         os.makedirs(config.STORAGE_DIR, exist_ok=True)
         os.makedirs(config.TEMPLATE_DIR, exist_ok=True)
+        os.makedirs(config.BACKUP_DIR, mode=0o755, exist_ok=True)
 
     # ---------- utilidades ----------
     def _conn(self):
@@ -160,7 +162,7 @@ class LibvirtDriver:
             conn.close()
 
     def reinstall(self, spec: VMSpec):
-        self.delete(spec.uuid)
+        self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
 
     def action(self, uuid: str, action: str):
@@ -189,21 +191,166 @@ class LibvirtDriver:
         finally:
             conn.close()
 
-    def delete(self, uuid: str):
+    def delete(self, uuid: str, purge_backups: bool = True):
         conn = self._conn()
         try:
             try:
                 dom = conn.lookupByName(_dom_name(uuid))
+            except libvirt.libvirtError:
+                dom = None  # ya no existe
+            if dom is not None:
                 if dom.isActive():
                     dom.destroy()
-                dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
-            except libvirt.libvirtError:
-                pass  # ya no existe
+                dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM
+                                  | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA)
         finally:
             conn.close()
         for p in self._paths(uuid):
             if os.path.exists(p):
                 os.remove(p)
+        if purge_backups:
+            shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
+
+    # ---------- snapshots (internos qcow2) ----------
+    def snapshot_list(self, uuid: str):
+        conn = self._conn()
+        try:
+            out = []
+            for snap in self._dom(conn, uuid).listAllSnapshots():
+                root = ET.fromstring(snap.getXMLDesc())
+                out.append({"name": snap.getName(), "state": root.findtext("state"),
+                            "created": int(root.findtext("creationTime") or 0),
+                            "description": root.findtext("description") or ""})
+            return out
+        finally:
+            conn.close()
+
+    def snapshot_create(self, uuid: str, name: str, description: str = ""):
+        check_snap_name(name)
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            # con la VM encendida se guarda también la RAM (checkpoint completo);
+            # el CD de cloud-init es de solo lectura y se excluye
+            memory = "internal" if dom.isActive() else "no"
+            xml = (f"<domainsnapshot><name>{name}</name><description>{escape(description[:200])}</description>"
+                   f"<memory snapshot='{memory}'/><disks><disk name='vda' snapshot='internal'/>"
+                   f"<disk name='sda' snapshot='no'/></disks></domainsnapshot>")
+            dom.snapshotCreateXML(xml, libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    def snapshot_revert(self, uuid: str, name: str):
+        check_snap_name(name)
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            snap = dom.snapshotLookupByName(name)
+            state = ET.fromstring(snap.getXMLDesc()).findtext("state")
+            if dom.isActive() and state == "shutoff":
+                dom.destroy()  # snapshot tomado en frío: apagar antes de volver a él
+            dom.revertToSnapshot(snap, libvirt.VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    def snapshot_delete(self, uuid: str, name: str):
+        check_snap_name(name)
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            try:
+                snap = dom.snapshotLookupByName(name)
+            except libvirt.libvirtError:
+                return  # ya no existe
+            snap.delete(0)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    # ---------- backups (copia completa comprimida) ----------
+    def backup_create(self, uuid: str, backup_id: int):
+        disk, _ = self._paths(uuid)
+        final = backup_path(uuid, backup_id)
+        os.makedirs(os.path.dirname(final), mode=0o755, exist_ok=True)
+        tmp, part = final + ".tmp", final + ".part"
+        try:
+            conn = self._conn()
+            try:
+                dom = self._dom(conn, uuid)
+                if dom.isActive():
+                    self._live_backup(dom, tmp)  # en caliente, sin parar la VM
+                    source = tmp
+                else:
+                    source = disk
+            finally:
+                conn.close()
+            qemu_img("convert", "-c", "-O", "qcow2", source, part)
+            os.replace(part, final)
+        finally:
+            for p in (tmp, part):
+                if os.path.exists(p):
+                    os.remove(p)
+        return {"size_bytes": os.path.getsize(final)}
+
+    def _live_backup(self, dom, target: str):
+        if os.path.exists(target):
+            os.remove(target)
+        xml = (f"<domainbackup mode='push'><disks>"
+               f"<disk name='vda' backup='yes' type='file'><driver type='qcow2'/><target file={quoteattr(target)}/></disk>"
+               f"<disk name='sda' backup='no'/></disks></domainbackup>")
+        try:
+            dom.backupBegin(xml, None, 0)
+            while dom.jobInfo()[0] != libvirt.VIR_DOMAIN_JOB_NONE:
+                time.sleep(2)
+            try:
+                stats = dom.jobStats(libvirt.VIR_DOMAIN_JOB_STATS_COMPLETED)
+            except libvirt.libvirtError:
+                stats = {}
+        except libvirt.libvirtError as e:
+            raise DriverError(f"backup en caliente falló: {e}")
+        if stats.get("type") in (libvirt.VIR_DOMAIN_JOB_FAILED, libvirt.VIR_DOMAIN_JOB_CANCELLED):
+            raise DriverError("backup en caliente falló o se canceló (¿se apagó la VM?)")
+        if not os.path.exists(target):
+            raise DriverError("backup en caliente no generó el archivo")
+        qemu_img("check", target)
+
+    def backup_restore(self, uuid: str, backup_id: int, disk_gb: int):
+        src = backup_path(uuid, backup_id)
+        if not os.path.isfile(src):
+            raise DriverError("el archivo de backup no existe en el nodo")
+        disk, _ = self._paths(uuid)
+        part = disk + ".restore"
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            if dom.isActive():
+                dom.destroy()
+            # los snapshots internos viven en el disco que se va a sustituir
+            for snap in dom.listAllSnapshots():
+                snap.delete(libvirt.VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY)
+            try:
+                qemu_img("convert", "-O", "qcow2", src, part)
+                if virtual_size(part) < disk_gb * 1024**3:
+                    qemu_img("resize", part, f"{disk_gb}G")
+                os.replace(part, disk)
+            finally:
+                if os.path.exists(part):
+                    os.remove(part)
+            dom.create()
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    def backup_delete(self, uuid: str, backup_id: int):
+        p = backup_path(uuid, backup_id)
+        if os.path.exists(p):
+            os.remove(p)
 
     def status(self, uuid: str):
         conn = self._conn()
