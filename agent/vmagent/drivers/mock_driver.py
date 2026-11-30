@@ -35,7 +35,7 @@ class MockDriver:
         return ["ubuntu-24.04.img", "ubuntu-22.04.img", "debian-12.qcow2", "almalinux-9.qcow2"]
 
     def create(self, spec: VMSpec):
-        time.sleep(2)  # simula la copia del disco
+        time.sleep(float(os.environ.get("VMAGENT_MOCK_SLOW", "2")))  # simula la copia del disco
         # disco y seed "reales" (pequeños) para poder probar la migración entre nodos
         for name in ("disk.qcow2", "seed.iso"):
             p = migration_path(spec.uuid, name)
@@ -141,7 +141,7 @@ class MockDriver:
     def backup_create(self, uuid, backup_id):
         if os.environ.get("VMAGENT_MOCK_BACKUP_FAIL"):
             raise DriverError("fallo simulado de backup")
-        time.sleep(2)
+        time.sleep(float(os.environ.get("VMAGENT_MOCK_SLOW", "2")))
         with _lock:
             self._vm(self._load(), uuid)
         # archivo real (pequeño) para poder probar la subida/descarga remota
@@ -158,7 +158,7 @@ class MockDriver:
         with open(src, "rb") as f:
             if not f.read(36) == uuid.encode():
                 raise DriverError("el backup no corresponde a esta VM")
-        time.sleep(2)
+        time.sleep(float(os.environ.get("VMAGENT_MOCK_SLOW", "2")))
         with _lock:
             d = self._load()
             v = self._vm(d, uuid)

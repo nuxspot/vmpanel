@@ -410,6 +410,27 @@ Proxmox y Virtualizor, y quien controla el nodo ya controla la VM igualmente (su
 - **Al actualizar desde una versión anterior:** `bandwidth_gb` era informativo y ahora se aplica, con
   `throttle` por defecto. Revisa tus planes.
 
+## Cola de tareas
+
+Las operaciones largas (crear, reinstalar, snapshots, backups, restaurar, cambiar de plan, migrar, modo
+rescate, descargar ISOs, aplicar red, eliminar) se guardan como tareas en la base de datos y las ejecutan
+4 hilos del panel:
+
+- **Reanudables**: si el panel se reinicia o se cae a mitad de una tarea, al arrancar la retoma donde
+  iba en vez de darla por fallida. Las que lanzan un trabajo en el nodo (backups, restauraciones,
+  migraciones…) guardan el id de ese trabajo y simplemente esperan a que termine: no se repite la copia
+  ni se crea la VM dos veces. Una migración retoma el paso en el que estaba (reserva de IPs, apagado,
+  copia, importación, limpieza). Tras 3 reanudaciones seguidas, la tarea se da por fallida.
+- **Reintentos**: si el nodo no responde o está ocupado, la tarea queda «pendiente» y se reintenta a los
+  30 s, 1, 2 y 5 minutos (`VMPANEL_TASK_RETRY_DELAYS`); si el nodo vuelve, se completa sola.
+- **En orden**: las tareas de una misma VM se ejecutan de una en una y en el orden en que se pidieron;
+  los backups automáticos van de uno en uno para no saturar los nodos.
+- **Secretos protegidos**: la contraseña de root de una creación/reinstalación o del modo rescate se
+  guarda cifrada con `VMPANEL_SECRET_KEY` y se borra en cuanto la tarea la usa. Si cambias esa clave
+  con tareas pendientes, esas tareas fallan (no se pueden leer sus datos).
+
+El resumen del administrador muestra cuántas tareas hay en curso o en cola, y cada VM su historial.
+
 ## Desarrollo sin KVM (modo simulado)
 
 ```bash
@@ -436,7 +457,9 @@ La documentación de la API está en `/api/docs`.
 | `VMPANEL_BACKUP_HOUR` | `3` | Hora local (0-23) de la ronda diaria de backups automáticos |
 | `VMPANEL_BACKUP_SCHEDULER` | `true` | Pon `false` para desactivar los backups automáticos |
 | `VMPANEL_TRAFFIC_INTERVAL` | `300` | Segundos entre lecturas del tráfico de los nodos (`0` lo desactiva) |
+| `VMPANEL_TASK_RETRY_DELAYS` | `30,60,120,300` | Segundos de espera entre reintentos de una tarea cuando el nodo no responde (uno por reintento) |
 | `VMPANEL_TRAFFIC_COUNT` | `both` | Qué cuenta para el límite: `both` (entrada + salida) u `out` (solo salida) |
+| `VMAGENT_MOCK_SLOW` | `2` | Solo en modo simulado: segundos que tardan crear, backup y restaurar |
 | `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
@@ -451,8 +474,7 @@ La documentación de la API está en `/api/docs`.
 
 Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 
-- [ ] Cola de tareas persistente (Celery/RQ). Ahora las tareas corren en hilos: si el panel se reinicia
-      durante una creación, la tarea se marca como fallida y la VM queda en `error` (se puede reinstalar).
+- [x] Cola de tareas persistente y reanudable (en la base de datos, sin Redis ni Celery).
 - [x] Snapshots y backups (manuales y automáticos con rotación).
 - [x] Backups remotos (S3 / SFTP).
 - [x] Avisos por email.

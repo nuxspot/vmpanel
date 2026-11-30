@@ -674,7 +674,7 @@ async function viewAdmin() {
   const [o, nodes] = await Promise.all([api("GET", "/admin/overview"), api("GET", "/admin/nodes")]);
   const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`;
   shell("/admin", `<h1>Resumen</h1><div class="grid">${stat("Servidores", `${o.vms_running} / ${o.vms}`)}${stat("Nodos", o.nodes)}
-    ${stat("Usuarios", o.users)}${stat("IPs libres", `${o.ips_free} / ${o.ips_total}`)}${stat("Tareas fallidas", o.tasks_failed)}</div>
+    ${stat("Usuarios", o.users)}${stat("IPs libres", `${o.ips_free} / ${o.ips_total}`)}${stat("Tareas en curso / en cola", o.tasks_queued)}${stat("Tareas fallidas", o.tasks_failed)}</div>
     <div class="card"><h2>Nodos</h2>${nodesTable(nodes, false)}</div>`);
   checkHealth(nodes);
 }

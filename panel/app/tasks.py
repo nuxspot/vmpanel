@@ -1,20 +1,265 @@
-"""Operaciones largas (crear/reinstalar/borrar) ejecutadas en hilos, con registro en la tabla tasks."""
+"""Cola de tareas persistente (en la base de datos) con reanudación.
+
+Cada operación larga es una fila de `tasks` con su tipo (kind), parámetros, progreso guardado (state) y,
+si hace falta, secretos cifrados. Varios trabajadores del panel la recorren:
+  - nunca ejecutan dos tareas a la vez sobre la misma VM (se respetan en orden);
+  - si el panel se reinicia a mitad, la tarea vuelve a la cola y se REANUDA: los trabajos del nodo guardan
+    su job_id en cuanto se lanzan (se sigue esperando ese mismo trabajo) y las operaciones directas
+    comprueban primero si ya se hicieron;
+  - si un nodo no responde o está ocupado, se reintenta más tarde (30 s, 1, 2 y 5 min).
+"""
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
-from . import agent_client, notify
+from . import agent_client, config, notify
 from .db import SessionLocal
-from datetime import datetime, timezone
-
 from .models import VM, Backup, IPAddress, Snapshot, Task
 
 log = logging.getLogger("vmpanel.tasks")
+BUSY_VM = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing")
+WORKERS = 4
+LIMITS = {"backup_auto": 1}         # como mucho N tareas de ese tipo a la vez (no saturar los discos)
+RETRY_DELAYS = [int(x) for x in os.environ.get("VMPANEL_TASK_RETRY_DELAYS", "30,60,120,300").split(",")]  # reintentos ante errores transitorios del nodo
+MAX_RESUMES = 3
+RESUME_MSG = "reanudando tras reiniciar el panel"
+TRANSIENT_MSGS = ("reintento en ", RESUME_MSG)                     # reanudaciones tras reinicios del panel antes de darla por fallida
+ALLOCATE = None                     # main.allocate_ip(db, node, family, mode): lo inyecta el panel al arrancar
 
 
+class TaskError(Exception):
+    pass
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+# ---------------- secretos cifrados (contraseñas root mientras la tarea los necesita) ----------------
+def _key() -> bytes:
+    return hashlib.sha256(("vmpanel-task-secrets|" + config.SECRET_KEY).encode()).digest()
+
+
+def seal(data: dict) -> str:
+    nonce, pt = os.urandom(16), json.dumps(data).encode()
+    stream = hashlib.shake_256(_key() + nonce).digest(len(pt))
+    ct = bytes(a ^ b for a, b in zip(pt, stream))
+    tag = hmac.new(_key(), nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.b64encode(nonce + tag + ct).decode()
+
+
+def unseal(blob: str) -> dict:
+    if not blob:
+        return {}
+    raw = base64.b64decode(blob)
+    nonce, tag, ct = raw[:16], raw[16:32], raw[32:]
+    if not hmac.compare_digest(tag, hmac.new(_key(), nonce + ct, hashlib.sha256).digest()[:16]):
+        raise TaskError("no se pueden leer los datos protegidos de la tarea (¿cambió VMPANEL_SECRET_KEY?)")
+    stream = hashlib.shake_256(_key() + nonce).digest(len(ct))
+    return json.loads(bytes(a ^ b for a, b in zip(ct, stream)))
+
+
+# ---------------- contexto de ejecución ----------------
+class Ctx:
+    def __init__(self, db, task: Task):
+        self.db, self.task = db, task
+        self.params = json.loads(task.params or "{}")
+        self.state = json.loads(task.state or "{}")
+        self.retrying = task.attempts > 1  # ya se intentó antes (reinicio del panel o reintento)
+
+    @property
+    def vm(self) -> VM | None:
+        return self.db.get(VM, self.task.vm_id) if self.task.vm_id else None
+
+    def save(self, **kv):
+        self.state.update(kv)
+        self.task.state = json.dumps(self.state)
+        self.db.commit()
+
+    def secret(self, name: str):
+        return unseal(self.task.secrets).get(name)
+
+    def drop_secrets(self):
+        if self.task.secrets:
+            self.task.secrets = ""
+            self.db.commit()
+
+    def note(self, message: str):
+        self.task.message = message
+        self.db.commit()
+
+    def job(self, key: str, node, method: str, path: str, body=None, timeout: float = 12 * 3600):
+        """Lanza un trabajo en el nodo y espera. Si la tarea se reanuda, sigue esperando el MISMO trabajo."""
+        jid = self.state.get(f"job:{key}")
+        if not jid:
+            jid = agent_client.call(node, method, path, body, timeout=60)["job_id"]
+            self.save(**{f"job:{key}": jid})
+        return agent_client.wait_job(node, jid, timeout=timeout)
+
+
+HANDLERS: dict[str, tuple] = {}
+
+
+def handler(*kinds, on_fail=None):
+    def deco(fn):
+        for k in kinds:
+            HANDLERS[k] = (fn, on_fail)
+        return fn
+    return deco
+
+
+# ---------------- cola ----------------
+_wake = threading.Event()
+_claim_lock = threading.Lock()
+
+
+def enqueue(db, kind: str, *, vm: VM | None = None, user=None, action: str | None = None, params: dict | None = None,
+            secrets: dict | None = None, message: str = "") -> Task:
+    if kind not in HANDLERS:
+        raise ValueError(f"tipo de tarea desconocido: {kind}")
+    t = Task(vm_id=vm.id if vm else None, user_id=getattr(user, "id", None), action=action or kind, kind=kind,
+             status="pending", params=json.dumps(params or {}), secrets=seal(secrets) if secrets else "",
+             message=message)
+    db.add(t)
+    db.commit()
+    _wake.set()
+    return t
+
+
+def _claim() -> int | None:
+    """Toma la siguiente tarea ejecutable (en orden, sin dos a la vez para la misma VM)."""
+    with _claim_lock:
+        db = SessionLocal()
+        try:
+            now = utcnow().replace(tzinfo=None)
+            running = list(db.execute(select(Task.vm_id, Task.kind).where(Task.status == "running",
+                                                                          Task.kind.is_not(None))))
+            busy_vms = {v for v, _ in running if v}
+            per_kind = {}
+            for _, k in running:
+                per_kind[k] = per_kind.get(k, 0) + 1
+            pending = db.scalars(select(Task).where(Task.status == "pending", Task.kind.is_not(None))
+                                 .order_by(Task.id).limit(200))
+            blocked_vms = set()
+            for t in pending:
+                if t.vm_id and (t.vm_id in busy_vms or t.vm_id in blocked_vms):
+                    continue
+                if t.next_run_at and t.next_run_at.replace(tzinfo=None) > now:
+                    if t.vm_id:
+                        blocked_vms.add(t.vm_id)  # las siguientes de esa VM esperan a esta (orden)
+                    continue
+                if t.kind in LIMITS and per_kind.get(t.kind, 0) >= LIMITS[t.kind]:
+                    continue
+                r = db.execute(update(Task).where(Task.id == t.id, Task.status == "pending")
+                               .values(status="running", attempts=Task.attempts + 1, next_run_at=None))
+                db.commit()
+                if r.rowcount:
+                    return t.id
+            return None
+        finally:
+            db.close()
+
+
+def _execute(task_id: int):
+    db = SessionLocal()
+    try:
+        task = db.get(Task, task_id)
+        fn, on_fail = HANDLERS.get(task.kind, (None, None))
+        ctx = Ctx(db, task)
+        try:
+            if fn is None:
+                raise TaskError(f"tipo de tarea desconocido: {task.kind}")
+            fn(ctx)
+            task.status = "done"
+            task.secrets = ""
+            if task.message.startswith(TRANSIENT_MSGS):  # el aviso de reintento ya no aplica
+                task.message = ""
+            db.commit()
+        except Exception as e:  # noqa: BLE001 - cualquier fallo queda registrado en la tarea
+            db.rollback()
+            task = db.get(Task, task_id)
+            transient = isinstance(e, agent_client.AgentError) and e.transient
+            n = task.attempts - 1
+            if transient and n < len(RETRY_DELAYS):
+                delay = RETRY_DELAYS[n]
+                task.status, task.next_run_at = "pending", utcnow() + timedelta(seconds=delay)
+                task.message = f"reintento en {delay} s: {e}"[:1000]
+                db.commit()
+                log.warning("tarea %s (%s): error transitorio, reintento en %s s: %s", task.id, task.kind, delay, e)
+                return
+            log.exception("tarea %s (%s) falló", task.id, task.kind)
+            vm = db.get(VM, task.vm_id) if task.vm_id else None
+            if vm and vm.status in BUSY_VM:
+                vm.status = "error"
+            if on_fail:
+                try:
+                    on_fail(Ctx(db, task), e)
+                except Exception:  # noqa: BLE001
+                    log.exception("on_fail de la tarea %s", task.id)
+            task = db.get(Task, task_id)
+            task.status, task.message, task.secrets = "failed", str(e)[:2000], ""
+            db.commit()
+    finally:
+        db.close()
+
+
+def _worker():
+    while True:
+        try:
+            tid = _claim()
+        except Exception:  # noqa: BLE001
+            log.exception("error tomando tareas")
+            tid = None
+        if tid:
+            _execute(tid)
+            continue
+        _wake.wait(2)
+        _wake.clear()
+
+
+def recover():
+    """Al arrancar: las tareas que estaban en marcha vuelven a la cola para reanudarse."""
+    db = SessionLocal()
+    try:
+        for t in db.scalars(select(Task).where(Task.status == "running")):
+            if t.kind and t.attempts <= MAX_RESUMES:
+                t.status, t.next_run_at = "pending", None
+                t.message = RESUME_MSG
+            else:
+                t.status = "failed"
+                t.message = "interrumpida por reinicio del panel" if not t.kind else \
+                    "interrumpida demasiadas veces por reinicios del panel"
+                vm = db.get(VM, t.vm_id) if t.vm_id else None
+                if vm and vm.status in BUSY_VM:
+                    vm.status = "error"
+        for t in db.scalars(select(Task).where(Task.status == "pending", Task.kind.is_(None))):
+            t.status = "done"  # filas de solo registro que quedaron a medio escribir
+        db.commit()
+    finally:
+        db.close()
+
+
+_started = False
+
+
+def start_workers(n: int = WORKERS):
+    global _started
+    if _started:
+        return
+    _started = True
+    for i in range(n):
+        threading.Thread(target=_worker, daemon=True, name=f"tareas-{i}").start()
+
+
+# ---------------- auxiliares ----------------
 def effective_speed(vm: VM) -> int:
     """Velocidad de red a aplicar: la del plan, o la reducida si superó el tráfico del mes."""
     if vm.throttled and vm.plan:
@@ -42,62 +287,6 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
     return spec
 
 
-def _set_task(db, task_id, status, message=None):
-    t = db.get(Task, task_id)
-    t.status = status
-    if message is not None:  # sin mensaje: conservar el que haya dejado la propia tarea
-        t.message = message
-    db.commit()
-
-
-def utcnow():
-    return datetime.now(timezone.utc)
-
-
-def run(task_id: int, vm_id: int, fn, on_fail=None):
-    """Ejecuta fn(db, vm) registrando el resultado en la tarea. on_fail(db, error) limpia estados."""
-    db = SessionLocal()
-    try:
-        _set_task(db, task_id, "running")
-        vm = db.get(VM, vm_id) if vm_id else None
-        fn(db, vm)
-        _set_task(db, task_id, "done")
-    except Exception as e:  # noqa: BLE001 - se registra cualquier fallo del nodo
-        log.exception("tarea %s falló", task_id)
-        db.rollback()
-        vm = db.get(VM, vm_id) if vm_id else None
-        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing"):
-            vm.status = "error"
-        if on_fail:
-            on_fail(db, e)
-        _set_task(db, task_id, "failed", str(e))
-    finally:
-        db.close()
-
-
-def start(task_id: int, vm_id: int, fn, on_fail=None):
-    threading.Thread(target=run, args=(task_id, vm_id, fn, on_fail), daemon=True).start()
-
-
-# ---- operaciones ----
-def do_create(password, ssh_key):
-    def fn(db, vm: VM):
-        sig = vm.net_signature
-        agent_client.call(vm.node, "POST", "/vms", build_spec(vm, password, ssh_key), timeout=900)
-        vm.status, vm.net_applied = "running", sig
-        db.commit()
-    return fn
-
-
-def do_reinstall(password, ssh_key):
-    def fn(db, vm: VM):
-        sig = vm.net_signature
-        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/reinstall",
-                          build_spec(vm, password, ssh_key), timeout=900)
-        vm.status, vm.net_applied = "running", sig
-        vm.snapshots.clear()  # el disco nuevo no tiene los snapshots anteriores
-        db.commit()
-    return fn
 
 
 NET_KEYS = ("mac", "ip", "prefix", "gateway", "ip6", "prefix6", "gateway6", "dns", "network_mode")
@@ -108,18 +297,6 @@ def target_mac(vm: VM) -> str:
     return vm.ipv4.mac if vm.ipv4 and vm.ipv4.mac else vm.mac
 
 
-def do_apply_network():
-    """Aplica IPs/MAC pendientes sin reinstalar (agente de QEMU dentro de la VM)."""
-    def fn(db, vm: VM):
-        sig, mac = vm.net_signature, target_mac(vm)
-        spec = build_spec(vm, None, None)
-        spec["mac"] = mac
-        body = {k: spec[k] for k in NET_KEYS if spec.get(k) is not None}
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/network", body)["job_id"]
-        agent_client.wait_job(vm.node, job, timeout=600)
-        vm.net_applied, vm.mac, vm.status = sig, mac, "running"
-        db.commit()
-    return fn
 
 
 def _vm_state(node, uuid) -> str:
@@ -129,191 +306,15 @@ def _vm_state(node, uuid) -> str:
         return "unknown"
 
 
-# ---- cambio de plan ----
-def do_resize(plan_id: int, was_running: bool):
-    def fn(db, vm: VM):
-        from .models import Plan
-        plan = db.get(Plan, plan_id)
-        net = plan.throttle_mbps if vm.throttled else plan.net_speed_mbps
-        body = {"vcpus": plan.vcpus, "ram_mb": plan.ram_mb, "disk_gb": max(plan.disk_gb, vm.disk_gb),
-                "cpu_percent": plan.cpu_percent, "net_speed_mbps": net}
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/resize", body)["job_id"]
-        res = agent_client.wait_job(vm.node, job, timeout=900)
-        vm.plan_id, vm.vcpus, vm.ram_mb, vm.disk_gb = plan.id, plan.vcpus, plan.ram_mb, body["disk_gb"]
-        vm.net_speed_mbps, vm.cpu_percent = plan.net_speed_mbps, plan.cpu_percent
-        vm.status = "running" if was_running else "stopped"
-        t = db.scalar(select(Task).where(Task.vm_id == vm.id, Task.action == "resize").order_by(Task.id.desc()))
-        notes = [f"{plan.name}: {plan.vcpus} vCPU, {plan.ram_mb} MB, {body['disk_gb']} GB"]
-        if res.get("rebooted"):
-            notes.append("reiniciada para aplicar vCPU/RAM")
-        if res.get("disk_grown"):
-            notes.append("disco ampliado" + ("" if res.get("fs_grown") or res.get("rebooted") or not was_running
-                                             else "; el sistema de archivos crecerá en el próximo arranque"))
-        if t:
-            t.message = " · ".join(notes)
-        db.commit()
-        from . import traffic
-        traffic.enforce(db, vm)  # el nuevo plan puede cambiar el límite de tráfico (subir de plan lo levanta)
-    return fn
 
 
-# ---- migración entre nodos ----
 def ips_to_replace(vm: VM, target_id: int):
     """IPs que no sirven en el nodo destino (pertenecen a un pool de otro nodo)."""
     return [ip for ip in vm.ips if ip.pool.node_id not in (None, target_id)]
 
 
-def do_migrate(target_id: int, allocate):
-    """Migración en frío: apagar en origen, el destino descarga los archivos con un ticket, arrancar en destino.
-    allocate(db, node, family, mode) es la función del panel que reserva IPs libres."""
-    def fn(db, vm: VM):
-        from .models import Node
-        from . import traffic
-        src, tgt = vm.node, db.get(Node, target_id)
-        log_task = db.scalar(select(Task).where(Task.vm_id == vm.id, Task.action == "migrate").order_by(Task.id.desc()))
-        step = lambda m: (setattr(log_task, "message", m), db.commit()) if log_task else None  # noqa: E731
-        was_running = _vm_state(src, vm.uuid) == "running"
-        old_ips, new_ips, ticket, imported = list(vm.ips), [], None, False
-        try:
-            # 1. IPs nuevas si las actuales no sirven en el destino (mismo modo para v4 y v6)
-            replace = ips_to_replace(vm, tgt.id)
-            mode = None
-            for ip in sorted(replace, key=lambda i: i.pool.family):
-                n = allocate(db, tgt, ip.pool.family, mode)
-                mode = mode or n.pool.mode
-                new_ips.append((ip, n))
-            # 2. apagar en el origen
-            if was_running:
-                step("apagando en el origen")
-                agent_client.call(src, "POST", f"/vms/{vm.uuid}/shutdown")
-                for _ in range(60):
-                    if _vm_state(src, vm.uuid) != "running":
-                        break
-                    time.sleep(2)
-                else:
-                    agent_client.call(src, "POST", f"/vms/{vm.uuid}/stop")
-            traffic.collect(db)  # últimos bytes contados en el origen
-            # 3. exportar (ticket temporal) e importar en el destino
-            step("copiando al nodo destino")
-            exp = agent_client.call(src, "POST", f"/vms/{vm.uuid}/export", timeout=60)
-            ticket = exp["ticket"]
-            for old, new in new_ips:
-                old.vm_id, new.vm_id = None, vm.id
-            db.flush()
-            db.refresh(vm)
-            spec = build_spec(vm, None, None)
-            spec.update(bridge=tgt.bridge, password=None, ssh_key=None)
-            body = {"source_url": src.api_url, "source_cert": src.tls_cert or None, "ticket": ticket,
-                    "files": exp["files"], "snapshots": exp["snapshots"], "spec": spec, "start": was_running}
-            job = agent_client.call(tgt, "POST", "/vms/import", body, timeout=60)["job_id"]
-            imported = True
-            agent_client.wait_job(tgt, job, timeout=24 * 3600)
-        except Exception:
-            # vuelta atrás: IPs como estaban, limpiar el destino y arrancar en el origen
-            for old, new in new_ips:
-                new.vm_id, old.vm_id = None, vm.id
-            db.commit()
-            if imported:
-                try:
-                    agent_client.call(tgt, "DELETE", f"/vms/{vm.uuid}", timeout=300)
-                except agent_client.AgentError:
-                    log.exception("no se pudo limpiar el destino de la migración")
-            if ticket:
-                agent_client.call(src, "DELETE", f"/export/{ticket}")
-            if was_running:
-                try:
-                    agent_client.call(src, "POST", f"/vms/{vm.uuid}/start")
-                except agent_client.AgentError:
-                    log.exception("no se pudo volver a arrancar la VM en el origen")
-            vm.status = _vm_state(src, vm.uuid) if _vm_state(src, vm.uuid) in ("running", "stopped") else "error"
-            db.commit()
-            raise
-
-        # 4. éxito: la VM vive en el destino
-        vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
-        db.commit()  # sigue en "migrating" hasta terminar (no admitir otras acciones a medias)
-        try:
-            agent_client.call(src, "DELETE", f"/export/{ticket}")
-            agent_client.call(src, "DELETE", f"/vms/{vm.uuid}", timeout=300)  # disco y backups locales (ya copiados)
-        except agent_client.AgentError:
-            log.exception("no se pudo limpiar el origen tras migrar %s", vm.hostname)
-        note = f"migrada de {src.name} a {tgt.name}"
-        if new_ips:
-            note += " con IPs nuevas: " + ", ".join(n.address for _, n in new_ips)
-            if was_running:
-                try:  # configurar las IPs nuevas dentro de la VM (agente de QEMU)
-                    db.refresh(vm)
-                    do_apply_network()(db, vm)
-                    note += " (aplicadas)"
-                except Exception as e:  # noqa: BLE001
-                    note += f" (pendientes de aplicar: {str(e)[-120:]})"
-            else:
-                note += " (pendientes de aplicar al encenderla)"
-        vm.status = "running" if was_running else "stopped"
-        step(note)
-    return fn
 
 
-def do_delete():
-    def fn(db, vm: VM):
-        for b in vm.backups:  # las copias remotas no viven en el nodo: borrarlas antes
-            if b.remote_key and b.storage:
-                try:
-                    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete",
-                                      delete_payload(b), timeout=600)
-                except agent_client.AgentError:
-                    log.exception("no se pudo borrar la copia remota del backup %s", b.id)
-        agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}", timeout=300)
-        db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None))
-        db.execute(update(Task).where(Task.vm_id == vm.id).values(vm_id=None))
-        db.delete(vm)
-        db.commit()
-    return fn
-
-
-# ---- snapshots ----
-def _set(model, obj_id, **values):
-    def on_fail(db, err):
-        obj = db.get(model, obj_id)
-        if obj:
-            for k, v in values.items():
-                setattr(obj, k, str(err) if v is ERROR else v)
-            db.commit()
-    return on_fail
-
-
-ERROR = object()  # marcador: guardar el mensaje de error en ese campo
-
-
-def do_snapshot_create(snap_id):
-    def fn(db, vm: VM):
-        snap = db.get(Snapshot, snap_id)
-        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots",
-                          {"name": snap.name, "description": snap.description}, timeout=600)
-        snap.status = "ready"
-        db.commit()
-    return fn, _set(Snapshot, snap_id, status="failed")
-
-
-def do_snapshot_revert(snap_id):
-    def fn(db, vm: VM):
-        snap = db.get(Snapshot, snap_id)
-        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots/{snap.name}/revert", timeout=600)
-        snap.status, vm.status = "ready", "running"
-        db.commit()
-    return fn, _set(Snapshot, snap_id, status="ready")
-
-
-def do_snapshot_delete(snap_id):
-    def fn(db, vm: VM):
-        snap = db.get(Snapshot, snap_id)
-        agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/snapshots/{snap.name}", timeout=600)
-        db.delete(snap)
-        db.commit()
-    return fn, _set(Snapshot, snap_id, status="ready")
-
-
-# ---- backups ----
 def storage_spec(storage) -> dict:
     return {"kind": storage.kind, **json.loads(storage.config or "{}")}
 
@@ -337,52 +338,6 @@ def _notify_backup_problem(db, vm: VM, b: Backup, problem: str, client: bool = T
                            dedup=f"b{b.id}", path=f"/#/vm/{vm.id}")
 
 
-def do_backup_create(backup_id):
-    def fn(db, vm: VM):
-        b = db.get(Backup, backup_id)
-        b.status = "running"
-        db.commit()
-        body = {}
-        if b.storage:
-            body = {"storage": storage_spec(b.storage), "keep_local": b.storage.keep_local}
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}", body)["job_id"]
-        res = agent_client.wait_job(vm.node, job)
-        b.status, b.size_bytes, b.finished_at = "ready", res.get("size_bytes", 0), utcnow()
-        b.remote_key, b.local = res.get("remote_key") or "", res.get("local", True)
-        if res.get("upload_error"):
-            b.message = f"guardado solo en el nodo: la subida a «{b.storage.name}» falló ({res['upload_error']})"
-            _notify_backup_problem(db, vm, b, b.message, client=False)  # el cliente sí tiene su backup
-        db.commit()
-        if b.kind == "auto":
-            rotate_auto_backups(db, vm)
-
-    def on_fail(db, err):
-        _set(Backup, backup_id, status="failed", message=ERROR)(db, err)
-        b = db.get(Backup, backup_id)
-        if b:
-            _notify_backup_problem(db, b.vm, b, str(err))
-    return fn, on_fail
-
-
-def do_backup_restore(backup_id):
-    def fn(db, vm: VM):
-        b = db.get(Backup, backup_id)
-        body = {"disk_gb": vm.disk_gb, **delete_payload(b)}
-        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore", body)["job_id"]
-        agent_client.wait_job(vm.node, job)
-        b.status, vm.status = "ready", "running"
-        vm.snapshots.clear()  # los snapshots internos se pierden al sustituir el disco
-        db.commit()
-    return fn, _set(Backup, backup_id, status="ready")
-
-
-def do_backup_delete(backup_id, prev_status="ready"):
-    def fn(db, vm: VM):
-        b = db.get(Backup, backup_id)
-        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete", delete_payload(b), timeout=600)
-        db.delete(b)
-        db.commit()
-    return fn, _set(Backup, backup_id, status=prev_status)
 
 
 def rotate_auto_backups(db, vm: VM):
@@ -396,3 +351,349 @@ def rotate_auto_backups(db, vm: VM):
             db.commit()
         except agent_client.AgentError:
             log.exception("no se pudo rotar el backup %s", old.id)
+
+
+def _mark_failed(model, field_values: dict):
+    def on_fail(ctx, err):
+        obj = ctx.db.get(model, ctx.params.get("id"))
+        if obj:
+            for k, v in field_values.items():
+                setattr(obj, k, str(err)[:1000] if v is ERROR else v)
+            ctx.db.commit()
+    return on_fail
+
+
+ERROR = object()  # marcador: guardar el mensaje de error en ese campo
+
+
+def _vm_exists(vm: VM) -> bool:
+    try:
+        agent_client.call(vm.node, "GET", f"/vms/{vm.uuid}", timeout=15)
+        return True
+    except agent_client.AgentNotFound:
+        return False
+    except agent_client.AgentError as e:
+        if e.status == 400:  # el agente responde 400 «VM no encontrada en el nodo»
+            return False
+        raise
+
+
+# ---------------- manejadores ----------------
+@handler("create")
+def h_create(ctx: Ctx):
+    vm = ctx.vm
+    sig = vm.net_signature
+    if not (ctx.retrying and _vm_exists(vm)):  # al reanudar: si el nodo ya la creó, no repetir
+        agent_client.call(vm.node, "POST", "/vms", build_spec(vm, ctx.secret("password"), ctx.params.get("ssh_key")),
+                          timeout=900)
+    ctx.drop_secrets()
+    vm.status, vm.net_applied = "running", sig
+    ctx.db.commit()
+
+
+@handler("reinstall")
+def h_reinstall(ctx: Ctx):
+    vm = ctx.vm
+    sig = vm.net_signature
+    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/reinstall",
+                      build_spec(vm, ctx.secret("password"), ctx.params.get("ssh_key")), timeout=900)
+    ctx.drop_secrets()
+    vm.status, vm.net_applied = "running", sig
+    vm.snapshots.clear()  # el disco nuevo no tiene los snapshots anteriores
+    ctx.db.commit()
+
+
+def apply_network(ctx: Ctx, vm: VM, key: str = "network"):
+    sig, mac = vm.net_signature, target_mac(vm)
+    spec = build_spec(vm, None, None)
+    spec["mac"] = mac
+    body = {k: spec[k] for k in NET_KEYS if spec.get(k) is not None}
+    ctx.job(key, vm.node, "POST", f"/vms/{vm.uuid}/network", body, timeout=600)
+    vm.net_applied, vm.mac = sig, mac
+
+
+def _restore_vm_status(ctx: Ctx, err):
+    vm = ctx.vm
+    if vm and vm.status == "error":
+        st = _vm_state(vm.node, vm.uuid)
+        was = ctx.params.get("was_running", True)
+        vm.status = st if st in ("running", "stopped") else ("running" if was else "stopped")
+        ctx.db.commit()
+
+
+@handler("apply_network", on_fail=_restore_vm_status)
+def h_apply_network(ctx: Ctx):
+    vm = ctx.vm
+    apply_network(ctx, vm)
+    vm.status = "running"
+    ctx.db.commit()
+
+
+@handler("resize", on_fail=_restore_vm_status)
+def h_resize(ctx: Ctx):
+    from .models import Plan
+    vm, plan = ctx.vm, ctx.db.get(Plan, ctx.params["plan_id"])
+    was_running = ctx.params["was_running"]
+    net = plan.throttle_mbps if vm.throttled else plan.net_speed_mbps
+    body = {"vcpus": plan.vcpus, "ram_mb": plan.ram_mb, "disk_gb": max(plan.disk_gb, vm.disk_gb),
+            "cpu_percent": plan.cpu_percent, "net_speed_mbps": net}
+    res = ctx.job("resize", vm.node, "POST", f"/vms/{vm.uuid}/resize", body, timeout=900)
+    vm.plan_id, vm.vcpus, vm.ram_mb, vm.disk_gb = plan.id, plan.vcpus, plan.ram_mb, body["disk_gb"]
+    vm.net_speed_mbps, vm.cpu_percent = plan.net_speed_mbps, plan.cpu_percent
+    vm.status = "running" if was_running else "stopped"
+    notes = [f"{plan.name}: {plan.vcpus} vCPU, {plan.ram_mb} MB, {body['disk_gb']} GB"]
+    if res.get("rebooted"):
+        notes.append("reiniciada para aplicar vCPU/RAM")
+    if res.get("disk_grown"):
+        notes.append("disco ampliado" + ("" if res.get("fs_grown") or res.get("rebooted") or not was_running
+                                         else "; el sistema de archivos crecerá en el próximo arranque"))
+    ctx.task.message = " · ".join(notes)
+    ctx.db.commit()
+    from . import traffic
+    traffic.enforce(ctx.db, vm)  # el nuevo plan puede cambiar el límite de tráfico
+
+
+@handler("delete")
+def h_delete(ctx: Ctx):
+    vm = ctx.vm
+    if vm is None:
+        return  # ya borrada (reanudación)
+    for b in vm.backups:  # las copias remotas no viven en el nodo: borrarlas antes
+        if b.remote_key and b.storage:
+            try:
+                agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete", delete_payload(b), timeout=600)
+            except agent_client.AgentError:
+                log.exception("no se pudo borrar la copia remota del backup %s", b.id)
+    agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}", timeout=300)
+    db = ctx.db
+    db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None))
+    db.execute(update(Task).where(Task.vm_id == vm.id, Task.id != ctx.task.id).values(vm_id=None))
+    ctx.task.vm_id = None
+    db.delete(vm)
+    db.commit()
+
+
+# ---- snapshots ----
+@handler("snapshot_create", on_fail=_mark_failed(Snapshot, {"status": "failed"}))
+def h_snapshot_create(ctx: Ctx):
+    vm, snap = ctx.vm, ctx.db.get(Snapshot, ctx.params["id"])
+    if ctx.retrying:
+        names = {s["name"] for s in agent_client.call(vm.node, "GET", f"/vms/{vm.uuid}/snapshots", timeout=30)}
+        if snap.name in names:
+            snap.status = "ready"
+            ctx.db.commit()
+            return
+    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots",
+                      {"name": snap.name, "description": snap.description}, timeout=600)
+    snap.status = "ready"
+    ctx.db.commit()
+
+
+@handler("snapshot_revert", on_fail=_mark_failed(Snapshot, {"status": "ready"}))
+def h_snapshot_revert(ctx: Ctx):
+    vm, snap = ctx.vm, ctx.db.get(Snapshot, ctx.params["id"])
+    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots/{snap.name}/revert", timeout=600)
+    snap.status, vm.status = "ready", "running"
+    ctx.db.commit()
+
+
+@handler("snapshot_delete", on_fail=_mark_failed(Snapshot, {"status": "ready"}))
+def h_snapshot_delete(ctx: Ctx):
+    vm, snap = ctx.vm, ctx.db.get(Snapshot, ctx.params["id"])
+    if snap is None:
+        return
+    agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}/snapshots/{snap.name}", timeout=600)
+    ctx.db.delete(snap)
+    ctx.db.commit()
+
+
+# ---- backups ----
+def _backup_failed(ctx: Ctx, err):
+    _mark_failed(Backup, {"status": "failed", "message": ERROR})(ctx, err)
+    b = ctx.db.get(Backup, ctx.params.get("id"))
+    if b:
+        _notify_backup_problem(ctx.db, b.vm, b, str(err))
+
+
+@handler("backup_create", "backup_auto", on_fail=_backup_failed)
+def h_backup_create(ctx: Ctx):
+    vm, b = ctx.vm, ctx.db.get(Backup, ctx.params["id"])
+    b.status = "running"
+    ctx.db.commit()
+    body = {}
+    if b.storage:
+        body = {"storage": storage_spec(b.storage), "keep_local": b.storage.keep_local}
+    res = ctx.job("backup", vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}", body)
+    b.status, b.size_bytes, b.finished_at = "ready", res.get("size_bytes", 0), utcnow()
+    b.remote_key, b.local = res.get("remote_key") or "", res.get("local", True)
+    if res.get("upload_error"):
+        b.message = f"guardado solo en el nodo: la subida a «{b.storage.name}» falló ({res['upload_error']})"
+        _notify_backup_problem(ctx.db, vm, b, b.message, client=False)  # el cliente sí tiene su backup
+    ctx.db.commit()
+    if b.kind == "auto":
+        rotate_auto_backups(ctx.db, vm)
+
+
+@handler("backup_restore", on_fail=_mark_failed(Backup, {"status": "ready"}))
+def h_backup_restore(ctx: Ctx):
+    vm, b = ctx.vm, ctx.db.get(Backup, ctx.params["id"])
+    body = {"disk_gb": vm.disk_gb, **delete_payload(b)}
+    ctx.job("restore", vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore", body)
+    b.status, vm.status = "ready", "running"
+    vm.snapshots.clear()  # los snapshots internos se pierden al sustituir el disco
+    ctx.db.commit()
+
+
+def _backup_delete_failed(ctx: Ctx, err):
+    _mark_failed(Backup, {"status": ctx.params.get("prev_status", "ready")})(ctx, err)
+
+
+@handler("backup_delete", on_fail=_backup_delete_failed)
+def h_backup_delete(ctx: Ctx):
+    vm, b = ctx.vm, ctx.db.get(Backup, ctx.params["id"])
+    if b is None:
+        return
+    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/delete", delete_payload(b), timeout=600)
+    ctx.db.delete(b)
+    ctx.db.commit()
+
+
+# ---- modo rescate ----
+@handler("rescue_enter", on_fail=_restore_vm_status)
+def h_rescue_enter(ctx: Ctx):
+    vm = ctx.vm
+    body = {"template": ctx.params["template"], "password": ctx.secret("password"),
+            "ssh_key": ctx.params.get("ssh_key"), "network": ctx.params["network"]}
+    ctx.job("rescue", vm.node, "POST", f"/vms/{vm.uuid}/rescue", body, timeout=600)
+    ctx.drop_secrets()
+    vm.rescue, vm.status = True, "running"
+    ctx.db.commit()
+
+
+@handler("rescue_exit", on_fail=_restore_vm_status)
+def h_rescue_exit(ctx: Ctx):
+    vm = ctx.vm
+    ctx.job("rescue_exit", vm.node, "DELETE", f"/vms/{vm.uuid}/rescue", timeout=600)
+    vm.rescue, vm.status = False, "running"
+    ctx.db.commit()
+
+
+# ---- ISOs ----
+@handler("iso_download")
+def h_iso_download(ctx: Ctx):
+    from .models import IsoImage, Node
+    iso, node = ctx.db.get(IsoImage, ctx.params["iso_id"]), ctx.db.get(Node, ctx.params["node_id"])
+    if iso is None or node is None:
+        return
+    body = {"filename": iso.filename, "url": iso.url}
+    if iso.sha256:
+        body["sha256"] = iso.sha256
+    res = ctx.job("iso", node, "POST", "/isos/download", body, timeout=6 * 3600)
+    ctx.task.message = f"{iso.filename} → {node.name} ({res.get('size', 0) // 1024**2} MB)"
+    ctx.db.commit()
+
+
+# ---- migración entre nodos (máquina de estados reanudable) ----
+def _migrate_rollback(ctx: Ctx, err):
+    from .models import Node
+    db, st, vm = ctx.db, ctx.state, ctx.vm
+    if vm is None:
+        return
+    src, tgt = db.get(Node, st.get("src", vm.node_id)), db.get(Node, ctx.params["node_id"])
+    for old_id, new_id in st.get("new_ips", []):  # IPs como estaban
+        db.get(IPAddress, new_id).vm_id = None
+        db.get(IPAddress, old_id).vm_id = vm.id
+    vm.node_id = src.id
+    db.commit()
+    if "job:import" in st:
+        try:
+            agent_client.call(tgt, "DELETE", f"/vms/{vm.uuid}", timeout=300)
+        except agent_client.AgentError:
+            log.exception("no se pudo limpiar el destino de la migración")
+    if st.get("ticket"):
+        try:
+            agent_client.call(src, "DELETE", f"/export/{st['ticket']}")
+        except agent_client.AgentError:
+            pass
+    if st.get("was_running"):
+        try:
+            agent_client.call(src, "POST", f"/vms/{vm.uuid}/start")
+        except agent_client.AgentError:
+            log.exception("no se pudo volver a arrancar la VM en el origen")
+    state = _vm_state(src, vm.uuid)
+    vm.status = state if state in ("running", "stopped") else "error"
+    db.commit()
+
+
+@handler("migrate", on_fail=_migrate_rollback)
+def h_migrate(ctx: Ctx):
+    """Migración en frío. Cada paso queda guardado: al reanudar se continúa por donde iba."""
+    from . import traffic
+    from .models import Node
+    db, vm = ctx.db, ctx.vm
+    tgt = db.get(Node, ctx.params["node_id"])
+    if "src" not in ctx.state:
+        ctx.save(src=vm.node_id, was_running=_vm_state(vm.node, vm.uuid) == "running")
+    src = db.get(Node, ctx.state["src"])
+    was_running = ctx.state["was_running"]
+    # 1. IPs nuevas si las actuales no sirven en el destino (mismo modo para v4 y v6)
+    if "new_ips" not in ctx.state:
+        pairs, mode = [], None
+        for ip in sorted(ips_to_replace(vm, tgt.id), key=lambda i: i.pool.family):
+            n = ALLOCATE(db, tgt, ip.pool.family, mode)
+            mode = mode or n.pool.mode
+            n.vm_id = vm.id  # reservada para esta VM (convive con la antigua hasta el cambio)
+            db.flush()
+            pairs.append([ip.id, n.id])
+        ctx.save(new_ips=pairs)  # misma transacción que la reserva: o se guardan ambas o ninguna
+    # 2. apagar en el origen
+    if was_running and not ctx.state.get("stopped"):
+        ctx.note("apagando en el origen")
+        if _vm_state(src, vm.uuid) == "running":
+            agent_client.call(src, "POST", f"/vms/{vm.uuid}/shutdown")
+            for _ in range(60):
+                if _vm_state(src, vm.uuid) != "running":
+                    break
+                time.sleep(2)
+            else:
+                agent_client.call(src, "POST", f"/vms/{vm.uuid}/stop")
+        traffic.collect(db)  # últimos bytes contados en el origen
+        ctx.save(stopped=True)
+    # 3. exportar (ticket temporal) e importar en el destino
+    if "ticket" not in ctx.state:
+        exp = agent_client.call(src, "POST", f"/vms/{vm.uuid}/export", timeout=60)
+        ctx.save(ticket=exp["ticket"], files=exp["files"], snapshots=exp["snapshots"])
+    if not ctx.state.get("ips_switched"):
+        for old_id, new_id in ctx.state["new_ips"]:
+            db.get(IPAddress, old_id).vm_id = None
+        ctx.save(ips_switched=True)
+    db.refresh(vm)
+    ctx.note("copiando al nodo destino")
+    spec = build_spec(vm, None, None)
+    spec.update(bridge=tgt.bridge, password=None, ssh_key=None)
+    body = {"source_url": src.api_url, "source_cert": src.tls_cert or None, "ticket": ctx.state["ticket"],
+            "files": ctx.state["files"], "snapshots": ctx.state["snapshots"], "spec": spec, "start": was_running}
+    ctx.job("import", tgt, "POST", "/vms/import", body, timeout=24 * 3600)
+    # 4. éxito: la VM vive en el destino
+    vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
+    db.commit()
+    try:
+        agent_client.call(src, "DELETE", f"/export/{ctx.state['ticket']}")
+        agent_client.call(src, "DELETE", f"/vms/{vm.uuid}", timeout=300)  # disco y backups locales (ya copiados)
+    except agent_client.AgentError:
+        log.exception("no se pudo limpiar el origen tras migrar %s", vm.hostname)
+    new = [db.get(IPAddress, n).address for _, n in ctx.state["new_ips"]]
+    note = f"migrada de {src.name} a {tgt.name}"
+    if new:
+        note += " con IPs nuevas: " + ", ".join(new)
+        if was_running:
+            try:  # configurar las IPs nuevas dentro de la VM (agente de QEMU)
+                db.refresh(vm)
+                apply_network(ctx, vm, key="migrate_network")
+                note += " (aplicadas)"
+            except Exception as e:  # noqa: BLE001
+                note += f" (pendientes de aplicar: {str(e)[-120:]})"
+        else:
+            note += " (pendientes de aplicar al encenderla)"
+    vm.status = "running" if was_running else "stopped"
+    ctx.note(note)

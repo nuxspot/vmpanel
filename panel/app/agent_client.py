@@ -9,7 +9,11 @@ from .models import Node
 
 
 class AgentError(Exception):
-    pass
+    def __init__(self, msg, status: int | None = None, transient: bool = False):
+        super().__init__(msg)
+        self.status = status
+        # transitorio: el nodo no responde o está ocupado con otra operación de esa VM -> se puede reintentar
+        self.transient = transient or status in (409, 502, 503, 504)
 
 
 class AgentNotFound(AgentError):
@@ -43,14 +47,14 @@ def call(node: Node, method: str, path: str, json=None, timeout=30.0):
         with _client(node, timeout) as c:
             r = c.request(method, path, json=json)
     except httpx.HTTPError as e:
-        raise AgentError(f"nodo {node.name} no responde: {e}") from e
+        raise AgentError(f"nodo {node.name} no responde: {e}", transient=True) from e
     if r.status_code >= 400:
         try:
             detail = r.json().get("detail", r.text)
         except ValueError:
             detail = r.text
         cls = AgentNotFound if r.status_code == 404 else AgentError
-        raise cls(f"nodo {node.name}: {detail}")
+        raise cls(f"nodo {node.name}: {detail}", status=r.status_code)
     return r.json()
 
 

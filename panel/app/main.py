@@ -49,23 +49,30 @@ def fix_pool_families():
 
 
 def recover_interrupted():
-    """Las tareas corren en hilos: si el panel se reinició a mitad, márcalas como fallidas."""
+    """Al arrancar: las tareas a medias vuelven a la cola y se reanudan. Solo lo que quedó ocupado SIN
+    ninguna tarea pendiente que lo vaya a terminar se da por fallido."""
+    tasks.recover()
     db = SessionLocal()
     try:
-        for t in db.scalars(select(Task).where(Task.status.in_(("pending", "running")))):
-            t.status, t.message = "failed", "interrumpida por reinicio del panel"
+        queued = {v for (v,) in db.execute(select(Task.vm_id).where(Task.status.in_(("pending", "running")),
+                                                                     Task.kind.is_not(None)))}
         for vm in db.scalars(select(VM).where(VM.status.in_(BUSY))):
-            vm.status = "error"
+            if vm.id not in queued:
+                vm.status = "error"
         for s in db.scalars(select(Snapshot).where(Snapshot.status.in_(SNAP_BUSY))):
-            s.status = "failed" if s.status == "creating" else "ready"
+            if s.vm_id not in queued:
+                s.status = "failed" if s.status == "creating" else "ready"
         for b in db.scalars(select(Backup).where(Backup.status.in_(BACKUP_BUSY))):
-            if b.status in ("pending", "running"):
-                b.status, b.message = "failed", "interrumpido por reinicio del panel"
-            else:
-                b.status = "ready"
+            if b.vm_id not in queued:
+                if b.status in ("pending", "running"):
+                    b.status, b.message = "failed", "interrumpido por reinicio del panel"
+                else:
+                    b.status = "ready"
         db.commit()
     finally:
         db.close()
+
+
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing")
 SNAP_BUSY = ("creating", "reverting", "deleting")
@@ -443,8 +450,8 @@ def vm_reinstall(vm_id: int, body: VMReinstall, user: User = Depends(current_use
         vm.mac = vm.ipv4.mac  # se aplica la MAC virtual asignada a su IP después de crearla
     vm.template_id, vm.status = tpl.id, "reinstalling"
     db.commit()
-    t = new_task(db, vm, user, "reinstall")
-    tasks.start(t.id, vm.id, tasks.do_reinstall(password, body.ssh_key))
+    t = tasks.enqueue(db, "reinstall", vm=vm, user=user, params={"ssh_key": body.ssh_key},
+                      secrets={"password": password})
     return {"task_id": t.id, "password": password}
 
 
@@ -500,8 +507,7 @@ def create_snapshot(vm_id: int, body: SnapshotCreate, user: User = Depends(curre
     db.flush()
     snap.name = f"snap-{snap.id}"
     db.commit()
-    t = new_task(db, vm, user, "snapshot")
-    tasks.start(t.id, vm.id, *tasks.do_snapshot_create(snap.id))
+    tasks.enqueue(db, "snapshot_create", vm=vm, user=user, action="snapshot", params={"id": snap.id})
     return snap_out(snap)
 
 
@@ -522,8 +528,7 @@ def revert_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user)
         raise HTTPException(409, "el snapshot no está listo")
     snap.status, vm.status = "reverting", "restoring"
     db.commit()
-    t = new_task(db, vm, user, "snapshot-revert")
-    tasks.start(t.id, vm.id, *tasks.do_snapshot_revert(snap.id))
+    t = tasks.enqueue(db, "snapshot_revert", vm=vm, user=user, action="snapshot-revert", params={"id": snap.id})
     return {"task_id": t.id}
 
 
@@ -537,8 +542,7 @@ def delete_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user)
     ensure_operable(vm, user)
     snap.status = "deleting"
     db.commit()
-    t = new_task(db, vm, user, "snapshot-delete")
-    tasks.start(t.id, vm.id, *tasks.do_snapshot_delete(snap.id))
+    t = tasks.enqueue(db, "snapshot_delete", vm=vm, user=user, action="snapshot-delete", params={"id": snap.id})
     return {"task_id": t.id}
 
 
@@ -555,9 +559,8 @@ def queue_backup(db, vm: VM, user: User | None, kind: str) -> tuple[Backup, Task
                storage_id=vm.plan.backup_storage_id if vm.plan else None)
     db.add(b)
     db.commit()
-    t = Task(vm_id=vm.id, user_id=user.id if user else None, action="backup" if kind == "manual" else "auto-backup")
-    db.add(t)
-    db.commit()
+    t = tasks.enqueue(db, "backup_create" if kind == "manual" else "backup_auto", vm=vm, user=user,
+                      action="backup" if kind == "manual" else "auto-backup", params={"id": b.id})
     return b, t
 
 
@@ -570,7 +573,6 @@ def create_backup(vm_id: int, user: User = Depends(current_user), db: Session = 
     if not user.is_admin and used >= plan_limit(vm, "max_backups"):
         raise HTTPException(409, f"límite de backups manuales alcanzado ({plan_limit(vm, 'max_backups')}); borra uno antes")
     b, t = queue_backup(db, vm, user, "manual")
-    tasks.start(t.id, vm.id, *tasks.do_backup_create(b.id))
     return backup_out(b)
 
 
@@ -591,8 +593,7 @@ def restore_backup(vm_id: int, backup_id: int, user: User = Depends(current_user
         raise HTTPException(409, "el backup no está listo")
     b.status, vm.status = "restoring", "restoring"
     db.commit()
-    t = new_task(db, vm, user, "backup-restore")
-    tasks.start(t.id, vm.id, *tasks.do_backup_restore(b.id))
+    t = tasks.enqueue(db, "backup_restore", vm=vm, user=user, action="backup-restore", params={"id": b.id})
     return {"task_id": t.id}
 
 
@@ -603,8 +604,8 @@ def delete_backup(vm_id: int, backup_id: int, user: User = Depends(current_user)
     prev = b.status
     b.status = "deleting"
     db.commit()
-    t = new_task(db, vm, user, "backup-delete")
-    tasks.start(t.id, vm.id, *tasks.do_backup_delete(b.id, prev))
+    t = tasks.enqueue(db, "backup_delete", vm=vm, user=user, action="backup-delete",
+                      params={"id": b.id, "prev_status": prev})
     return {"task_id": t.id}
 
 
@@ -658,21 +659,8 @@ def iso_out(i: IsoImage, nodes: dict | None = None) -> dict:
 
 
 def _download_iso_on(db, iso: IsoImage, node: Node, user: User | None):
-    t = Task(user_id=user.id if user else None, action="iso-download", message=f"{iso.filename} → {node.name}")
-    db.add(t)
-    db.commit()
-
-    def fn(db2, _vm):
-        n = db2.get(Node, node.id)
-        body = {"filename": iso.filename, "url": iso.url}
-        if iso.sha256:
-            body["sha256"] = iso.sha256
-        job = agent_client.call(n, "POST", "/isos/download", body)["job_id"]
-        res = agent_client.wait_job(n, job, timeout=6 * 3600)
-        tk = db2.get(Task, t.id)
-        tk.message = f"{iso.filename} → {n.name} ({res.get('size', 0) // 1024**2} MB)"
-        db2.commit()
-    tasks.start(t.id, None, fn)
+    tasks.enqueue(db, "iso_download", user=user, action="iso-download", message=f"{iso.filename} → {node.name}",
+                  params={"iso_id": iso.id, "node_id": node.id})
 
 
 @app.get("/api/admin/isos", dependencies=[Depends(admin_user)])
@@ -808,18 +796,10 @@ def vm_enter_rescue(vm_id: int, body: RescueIn, user: User = Depends(current_use
     was_running = vm.status == "running"
     vm.status = "rescuing"
     db.commit()
-    t = new_task(db, vm, user, "rescue-enter")
-    t.message = f"sistema de rescate: {tpl.name}"
-    db.commit()
-
-    def fn(db2, v):
-        job = agent_client.call(v.node, "POST", f"/vms/{v.uuid}/rescue",
-                                {"template": tpl.filename, "password": password, "ssh_key": body.ssh_key,
-                                 "network": network})["job_id"]
-        agent_client.wait_job(v.node, job, timeout=600)
-        v.rescue, v.status = True, "running"
-        db2.commit()
-    tasks.start(t.id, vm.id, fn, _restore_status(vm.id, was_running))
+    t = tasks.enqueue(db, "rescue_enter", vm=vm, user=user, action="rescue-enter",
+                      message=f"sistema de rescate: {tpl.name}", secrets={"password": password},
+                      params={"template": tpl.filename, "ssh_key": body.ssh_key, "network": network,
+                              "was_running": was_running})
     return {"task_id": t.id, "password": password, "template": tpl.name, "ip": vm.ipv4.address if vm.ipv4 else None}
 
 
@@ -832,14 +812,7 @@ def vm_exit_rescue(vm_id: int, user: User = Depends(current_user), db: Session =
         raise HTTPException(409, f"la VM está ocupada ({vm.status})")
     vm.status = "rescuing"
     db.commit()
-    t = new_task(db, vm, user, "rescue-exit")
-
-    def fn(db2, v):
-        job = agent_client.call(v.node, "DELETE", f"/vms/{v.uuid}/rescue")["job_id"]
-        agent_client.wait_job(v.node, job, timeout=600)
-        v.rescue, v.status = False, "running"
-        db2.commit()
-    tasks.start(t.id, vm.id, fn, _restore_status(vm.id, True))
+    t = tasks.enqueue(db, "rescue_exit", vm=vm, user=user, action="rescue-exit", params={"was_running": True})
     return {"task_id": t.id}
 
 
@@ -928,7 +901,8 @@ def overview(db: Session = Depends(get_db)):
     return {"nodes": count(Node), "users": count(User), "vms": count(VM),
             "vms_running": count(VM, VM.status == "running"),
             "ips_total": count(IPAddress), "ips_free": count(IPAddress, IPAddress.vm_id.is_(None)),
-            "tasks_failed": count(Task, Task.status == "failed")}
+            "tasks_failed": count(Task, Task.status == "failed"),
+            "tasks_queued": count(Task, Task.status.in_(("pending", "running")))}
 
 
 # ---- nodos ----
@@ -1519,8 +1493,7 @@ def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_u
     db.commit()
     password = body.password or secrets.token_urlsafe(12)
     request.state.audit_target, request.state.audit_vm_id = f"VM {vm.hostname} (#{vm.id}) de {owner.email}", vm.id
-    t = new_task(db, vm, me, "create")
-    tasks.start(t.id, vm.id, tasks.do_create(password, body.ssh_key))
+    t = tasks.enqueue(db, "create", vm=vm, user=me, params={"ssh_key": body.ssh_key}, secrets={"password": password})
     return {"vm": vm_out(db.get(VM, vm.id), True), "task_id": t.id, "password": password}
 
 
@@ -1552,19 +1525,10 @@ def admin_resize(vm_id: int, body: VMResize, me: User = Depends(admin_user), db:
     was_running = vm.status == "running"
     vm.status = "resizing"
     db.commit()
-    t = new_task(db, vm, me, "resize")
-    tasks.start(t.id, vm.id, tasks.do_resize(plan.id, was_running), _restore_status(vm.id, was_running))
+    t = tasks.enqueue(db, "resize", vm=vm, user=me, params={"plan_id": plan.id, "was_running": was_running})
     return {"task_id": t.id, "restart": was_running and (plan.vcpus, plan.ram_mb) != (vm.vcpus, vm.ram_mb)}
 
 
-def _restore_status(vm_id: int, was_running: bool):
-    def on_fail(db2, err):
-        v = db2.get(VM, vm_id)
-        if v and v.status == "error":
-            st = tasks._vm_state(v.node, v.uuid)
-            v.status = st if st in ("running", "stopped") else ("running" if was_running else "stopped")
-            db2.commit()
-    return on_fail
 
 
 @app.post("/api/admin/vms/{vm_id}/migrate")
@@ -1602,10 +1566,8 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
     was_running = vm.status == "running"
     vm.status = "migrating"
     db.commit()
-    t = new_task(db, vm, me, "migrate")
-    t.message = f"hacia {tgt.name}"
-    db.commit()
-    tasks.start(t.id, vm.id, tasks.do_migrate(tgt.id, allocate_ip), _restore_status(vm.id, was_running))
+    t = tasks.enqueue(db, "migrate", vm=vm, user=me, message=f"hacia {tgt.name}",
+                      params={"node_id": tgt.id, "was_running": was_running})
     return {"task_id": t.id, "new_ips": [ip.address for ip in replace]}
 
 
@@ -1622,20 +1584,7 @@ def admin_apply_network(vm_id: int, me: User = Depends(admin_user), db: Session 
         ensure_mac_not_live(db, mac, vm.id)
     vm.status = "restoring"  # bloquea otras acciones mientras dura (con cambio de MAC se reinicia)
     db.commit()
-    t = new_task(db, vm, me, "network-apply")
-
-    def on_fail(db2, err):
-        # el agente deshace el cambio si falla, pero si ya había apagado la VM (cambio de MAC) puede
-        # haberse quedado apagada: preguntar al nodo en vez de suponer
-        v = db2.get(VM, vm.id)
-        if v and v.status == "error":
-            try:
-                st = agent_client.call(v.node, "GET", f"/vms/{v.uuid}", timeout=10)["state"]
-                v.status = st if st in ("running", "stopped") else "error"
-            except agent_client.AgentError:
-                pass
-            db2.commit()
-    tasks.start(t.id, vm.id, tasks.do_apply_network(), on_fail)
+    t = tasks.enqueue(db, "apply_network", vm=vm, user=me, action="network-apply", params={"was_running": True})
     return {"task_id": t.id}
 
 
@@ -1676,8 +1625,7 @@ def admin_delete_vm(vm_id: int, me: User = Depends(admin_user), db: Session = De
         raise HTTPException(409, reason)
     vm.status = "deleting"
     db.commit()
-    t = new_task(db, vm, me, "delete")
-    tasks.start(t.id, vm.id, tasks.do_delete())
+    t = tasks.enqueue(db, "delete", vm=vm, user=me)
     return {"task_id": t.id}
 
 
@@ -1966,11 +1914,9 @@ def run_auto_backups():
                 if lock_reason(vm) or vm.rescue:
                     logging.info("backup automático de %s pospuesto: %s", vm.hostname, lock_reason(vm) or "modo rescate")
                     continue
-                b, t = queue_backup(db, vm, None, "auto")
-                backup_id, task_id = b.id, t.id
+                queue_backup(db, vm, None, "auto")  # la cola los ejecuta de uno en uno (LIMITS)
             finally:
                 db.close()
-            tasks.run(task_id, vm_id, *tasks.do_backup_create(backup_id))
     finally:
         _auto_lock.release()
 
@@ -1984,6 +1930,9 @@ def auto_backup_loop():
             logging.exception("error en backups automáticos")
         time.sleep(60)
 
+
+tasks.ALLOCATE = allocate_ip  # la migración reserva IPs con la misma lógica que el panel
+tasks.start_workers()
 
 if config.TRAFFIC_INTERVAL > 0:
     traffic.start()

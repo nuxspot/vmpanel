@@ -300,3 +300,10 @@ class Task(Base):
     message: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(default=now)
     updated_at: Mapped[datetime] = mapped_column(default=now, onupdate=now)
+    # cola persistente: tipo de operación, parámetros, progreso guardado (para reanudar), secretos cifrados
+    kind: Mapped[Optional[str]] = mapped_column(String(40), nullable=True, index=True)
+    params: Mapped[str] = mapped_column(Text, default="")
+    state: Mapped[str] = mapped_column(Text, default="")
+    secrets: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(default=0)
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
