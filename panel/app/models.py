@@ -19,6 +19,11 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(default=False)
     max_vms: Mapped[int] = mapped_column(default=5)
     notify_email: Mapped[bool] = mapped_column(default=True)  # recibir avisos por email
+    # 2FA (TOTP): secreto activo, secreto pendiente de confirmar, último paso usado (anti-reutilización)
+    totp_secret: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    totp_pending: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    totp_last_step: Mapped[int] = mapped_column(BigInteger, default=0)
+    recovery_codes: Mapped[str] = mapped_column(Text, default="")  # hashes SHA-256 separados por comas
     created_at: Mapped[datetime] = mapped_column(default=now)
     vms: Mapped[list["VM"]] = relationship(back_populates="user")
 
@@ -222,6 +227,22 @@ class IsoImage(Base):
     sha256: Mapped[str] = mapped_column(String(64), default="")
     public: Mapped[bool] = mapped_column(default=True)  # visible para los clientes
     created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class ApiKey(Base):
+    """Clave de API: «vmp_<prefijo>_<secreto>». Solo se guarda el SHA-256; el prefijo sirve para buscarla."""
+    __tablename__ = "api_keys"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    prefix: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    key_hash: Mapped[str] = mapped_column(String(64))
+    read_only: Mapped[bool] = mapped_column(default=False)
+    allowed_ips: Mapped[str] = mapped_column(String(500), default="")  # IPs/redes separadas por comas; vacío = todas
+    created_at: Mapped[datetime] = mapped_column(default=now)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    last_used_ip: Mapped[str] = mapped_column(String(64), default="")
+    user: Mapped["User"] = relationship()
 
 
 class Setting(Base):

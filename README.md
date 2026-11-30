@@ -53,6 +53,8 @@ en el navegador.
 - Agente protegido con token y TLS (certificado autofirmado fijado por nodo).
 - Anti-spoofing de IP/MAC/ARP con el nwfilter `clean-traffic` de libvirt.
 - Contraseñas con scrypt, cookie de sesión `HttpOnly` + `SameSite=Strict`, comprobación de `Origin` en el websocket.
+- Verificación en dos pasos (TOTP) con códigos de recuperación, y límite de intentos de inicio de sesión.
+- Claves de API con hash, opción de solo lectura y lista de IPs permitidas.
 - Las sesiones se invalidan al cambiar la contraseña.
 
 ## Instalación en Ubuntu 22.04 / 24.04
@@ -289,6 +291,29 @@ En la ficha de la VM (administración):
 
 **Si algo falla**, se limpia el destino, se devuelven las IPs y la VM vuelve a arrancar en el origen.
 
+## Verificación en dos pasos y claves de API
+
+**2FA (TOTP).** Se activa en **Mi cuenta**: se escanea el QR con cualquier app de autenticación (Google
+Authenticator, Authy, 1Password, Bitwarden…) y se guardan los **10 códigos de recuperación**.
+- **Al iniciar sesión**, después de la contraseña se pide el código. Cada código vale una sola vez, se tolera
+  ±30 s de desfase de reloj, y los códigos de recuperación también son de un solo uso.
+- **Si un usuario pierde el móvil y los códigos**, un administrador puede quitarle el 2FA desde **Usuarios**.
+- **Límite de intentos:** 10 fallos en 15 minutos (por IP o por cuenta) bloquean temporalmente el inicio de
+  sesión.
+
+**Claves de API.** Se crean en **Mi cuenta → Claves de API**. La clave se muestra una sola vez y solo se guarda
+su hash.
+- **Permisos:** una clave tiene los mismos permisos que su usuario. Con la de un administrador, la API completa
+  (la que usará el módulo de WHMCS).
+- **Opciones:** **solo lectura** e **IPs o redes permitidas**. Recomendado para integraciones.
+- **Seguridad:** una clave no puede crear otras claves ni tocar el 2FA; eso solo se hace desde una sesión del
+  navegador. Los administradores ven y pueden revocar todas las claves en **Ajustes**.
+- **Documentación interactiva** de todos los endpoints: `/api/docs`.
+
+```bash
+curl -H "Authorization: Bearer vmp_xxxxxxxxxxxx_..." https://panel.ejemplo.com/api/vms
+```
+
 ## ISOs y modo rescate
 
 **ISOs.** En **Admin → ISOs** se añaden por URL, con SHA-256 opcional (recomendado):
@@ -418,6 +443,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Cambiar de plan (subir/bajar) y migración en frío entre nodos.
 - [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
 - [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.
-- [ ] 2FA, API keys para clientes, módulo de WHMCS y registro de auditoría.
+- [x] 2FA (TOTP) y claves de API.
+- [ ] Módulo de WHMCS y registro de auditoría.
 - [ ] Gráficas históricas (guardar las estadísticas en series temporales).
 - [ ] Contenedores LXC además de KVM.

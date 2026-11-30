@@ -174,13 +174,87 @@ function shell(active, content) {
 // ---------------- vistas: autenticación ----------------
 function viewLogin() {
   app.innerHTML = `<div class="login card"><div class="brand" style="color:var(--text);padding:0 0 14px"><span class="dot"></span>VMPanel</div>
-    <form><label>Email</label><input name="email" type="email" required autofocus><label>Contraseña</label>
-    <input name="password" type="password" required><button class="btn primary" style="width:100%;margin-top:18px;justify-content:center">Entrar</button></form></div>`;
+    <form><div id="step1"><label>Email</label><input name="email" type="email" required autofocus><label>Contraseña</label>
+    <input name="password" type="password" required></div>
+    <div id="step2" class="hidden"><label>Código de verificación</label>
+      <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+      <p class="muted" style="font-size:12px;margin:6px 0 0">El código de 6 cifras de tu app de autenticación, o un código de recuperación.</p></div>
+    <button class="btn primary" style="width:100%;margin-top:18px;justify-content:center">Entrar</button></form></div>`;
   $("form").onsubmit = async (e) => {
     e.preventDefault();
-    try { await api("POST", "/auth/login", formData(e.target)); ME = await api("GET", "/me"); location.hash = "#/"; }
-    catch (err) { toast(err.message, true); }
+    const d = formData(e.target);
+    if (!d.code) delete d.code;
+    try { await api("POST", "/auth/login", d); ME = await api("GET", "/me"); location.hash = "#/"; }
+    catch (err) {
+      if (err.message === "2fa_required") {
+        $("#step1").classList.add("hidden"); $("#step2").classList.remove("hidden"); $("input[name=code]").focus();
+      } else toast(err.message, true);
+    }
   };
+}
+
+function showCodes(title, codes) {
+  const box = modal(`<h2>${esc(title)}</h2><p class="muted">Guárdalos en un lugar seguro. Cada uno sirve <b>una sola vez</b> para entrar si pierdes el móvil.
+    No se volverán a mostrar.</p><div class="secret" style="columns:2;font-size:15px">${codes.map((c) => `<div>${esc(c)}</div>`).join("")}</div>
+    <div class="row" style="justify-content:flex-end;margin-top:16px"><button class="btn" data-copy>Copiar</button><button class="btn primary" data-close>Los he guardado</button></div>`);
+  box.querySelector("[data-copy]").onclick = () => navigator.clipboard?.writeText(codes.join("\n")).then(() => toast("Copiados"));
+  box.querySelector("[data-close]").onclick = closeModal;
+}
+
+function renderTwoFactor() {
+  const el = $("#twofa"); if (!el) return;
+  el.innerHTML = ME.has_2fa
+    ? `<p>${badge("done", "", "activada")} Te pediremos un código de tu app al iniciar sesión.</p>
+       <p class="muted">Códigos de recuperación sin usar: <b>${ME.recovery_left}</b></p>
+       <div class="row"><button class="btn" id="tf-codes">Generar códigos nuevos</button><button class="btn danger" id="tf-off">Desactivar</button></div>`
+    : `<p class="muted">Protege tu cuenta con un código de tu móvil (Google Authenticator, Authy, 1Password, Bitwarden…) además de la contraseña.</p>
+       <button class="btn primary" id="tf-on">Activar verificación en dos pasos</button>`;
+  const confirmFields = [{ name: "password", label: "Contraseña", type: "password", full: true },
+    { name: "code", label: "Código de la app (o de recuperación)", full: true }];
+  if (ME.has_2fa) {
+    $("#tf-off").onclick = () => formModal("Desactivar la verificación en dos pasos", confirmFields, null, async (d) => {
+      await api("POST", "/me/2fa/disable", d); closeModal(); ME = await api("GET", "/me"); renderTwoFactor(); toast("2FA desactivado"); }, "Desactivar");
+    $("#tf-codes").onclick = () => formModal("Códigos de recuperación nuevos", confirmFields, null, async (d) => {
+      const r = await api("POST", "/me/2fa/recovery", d); ME = await api("GET", "/me"); renderTwoFactor(); showCodes("Códigos de recuperación nuevos", r.recovery_codes); }, "Generar");
+  } else {
+    $("#tf-on").onclick = () => formModal("Activar la verificación en dos pasos", [{ name: "password", label: "Tu contraseña actual", type: "password", full: true }], null, async (d) => {
+      const r = await api("POST", "/me/2fa/setup", d);
+      const box = modal(`<h2>Escanea el código</h2><p class="muted">Con tu app de autenticación. Si no puedes escanearlo, introduce esta clave a mano:</p>
+        <div style="background:#fff;padding:10px;border-radius:8px;width:220px;margin:0 auto">${r.qr_svg}</div>
+        <div class="secret" style="text-align:center;margin-top:10px">${esc(r.secret.replace(/(.{4})/g, "$1 ").trim())}</div>
+        <form><label>Código de 6 cifras que muestra la app</label><input name="code" inputmode="numeric" autocomplete="one-time-code" required>
+        <div class="row" style="justify-content:flex-end;margin-top:16px"><button type="button" class="btn" data-close>Cancelar</button><button class="btn primary">Activar</button></div></form>`);
+      const svg = box.querySelector("svg"); if (svg) { svg.setAttribute("width", "200"); svg.setAttribute("height", "200"); }
+      box.querySelector("[data-close]").onclick = closeModal;
+      box.querySelector("form").onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api("POST", "/me/2fa/enable", formData(e.target));
+          ME = await api("GET", "/me"); renderTwoFactor(); showCodes("2FA activado: códigos de recuperación", res.recovery_codes);
+        } catch (err) { toast(err.message, true); }
+      };
+    }, "Continuar");
+  }
+}
+
+async function renderApiKeys() {
+  const el = $("#apikeys"); if (!el) return;
+  const keys = await api("GET", "/me/apikeys");
+  el.innerHTML = `<p class="muted" style="margin-top:0">Para usar la API desde scripts o integraciones (p. ej. WHMCS): <span class="mono">Authorization: Bearer &lt;clave&gt;</span>.
+      Una clave tiene tus mismos permisos${ME.is_admin ? " (eres administrador: acceso completo)" : ""}. Documentación: <a href="/api/docs" target="_blank">/api/docs</a></p>
+    ${keys.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Clave</th><th>Permisos</th><th>Último uso</th><th></th></tr></thead><tbody>
+      ${keys.map((k) => `<tr><td><b>${esc(k.name)}</b></td><td class="mono" style="font-size:12px">${esc(k.prefix)}</td>
+        <td>${k.read_only ? "solo lectura" : "lectura y escritura"}${k.allowed_ips ? `<div class="muted" style="font-size:12px">desde ${esc(k.allowed_ips)}</div>` : ""}</td>
+        <td class="muted" style="font-size:12px">${k.last_used_at ? fmtDate(k.last_used_at) + " · " + esc(k.last_used_ip) : "nunca"}</td>
+        <td style="text-align:right"><button class="btn sm danger" data-revoke="${k.id}">Revocar</button></td></tr>`).join("")}</tbody></table></div>` : ""}
+    <button class="btn primary" id="key-new" style="margin-top:10px">+ Nueva clave</button>`;
+  $("#key-new").onclick = () => formModal("Nueva clave de API", [
+    { name: "name", label: "Nombre (para qué es)", required: true, placeholder: "WHMCS", full: true },
+    { name: "allowed_ips", label: "IPs o redes permitidas (coma; vacío = cualquiera)", placeholder: "203.0.113.5, 10.0.0.0/24", full: true },
+    { name: "read_only", label: "Solo lectura", type: "checkbox" },
+  ], null, async (d) => { const r = await api("POST", "/me/apikeys", d); closeModal(); showSecret(`Clave de API «${r.name}»`, r.key); renderApiKeys(); }, "Crear");
+  el.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = () => confirmBox("Lo que use esta clave dejará de funcionar inmediatamente.", async () => {
+    await api("DELETE", `/me/apikeys/${b.dataset.revoke}`); toast("Clave revocada"); renderApiKeys(); })));
 }
 
 function viewAccount() {
@@ -190,7 +264,10 @@ function viewAccount() {
     <button class="btn primary" style="margin-top:16px">Guardar</button></form></div>
     <div class="card" style="max-width:460px"><h2>Avisos por email</h2>
     <label class="check"><input type="checkbox" id="notify" ${ME.notify_email ? "checked" : ""}> Recibir avisos en ${esc(ME.email)}</label>
-    <p class="muted" style="margin-bottom:0">Por ejemplo, cuando un servidor se acerca a su límite de tráfico o un backup falla.</p></div>`);
+    <p class="muted" style="margin-bottom:0">Por ejemplo, cuando un servidor se acerca a su límite de tráfico o un backup falla.</p></div>
+    <div class="card" style="max-width:760px"><h2>Verificación en dos pasos</h2><div id="twofa"></div></div>
+    <div class="card" style="max-width:760px"><h2>Claves de API</h2><div id="apikeys" class="muted">Cargando…</div></div>`);
+  renderTwoFactor(); renderApiKeys();
   $("#notify").onchange = async (e) => {
     try { const r = await api("POST", "/me/notifications", { notify_email: e.target.checked }); ME.notify_email = r.notify_email; toast("Preferencia guardada"); }
     catch (err) { toast(err.message, true); }
@@ -717,7 +794,11 @@ const viewTemplates = () => viewCrud({
 
 const viewUsers = () => viewCrud({
   path: "/admin/users", title: "Usuarios", endpoint: "/admin/users",
-  columns: [["email", "Email"], ["is_admin", "Rol", (v) => (v ? badge("admin") : "cliente")], ["vms", "VMs", (v, it) => `${v} / ${it.max_vms}`]],
+  columns: [["email", "Email"], ["is_admin", "Rol", (v) => (v ? badge("admin") : "cliente")], ["vms", "VMs", (v, it) => `${v} / ${it.max_vms}`],
+    ["has_2fa", "2FA", (v, it) => (v ? `${badge("done", "", "activo")} <button class="btn sm" data-reset2fa="${it.id}">Quitar</button>` : `<span class="muted">—</span>`)]],
+  extra: { after: () => document.querySelectorAll("[data-reset2fa]").forEach((b) => (b.onclick = () => confirmBox(
+    "Se quitará la verificación en dos pasos de este usuario (por ejemplo, si perdió el móvil y los códigos de recuperación). Podrá entrar solo con su contraseña y volver a activarla.",
+    async () => { await api("POST", `/admin/users/${b.dataset.reset2fa}/2fa/reset`); toast("2FA quitado"); route(); }))) },
   fields: () => (it) => [
     { name: "email", label: "Email", required: true, type: "email" },
     { name: "password", label: it ? "Nueva contraseña (vacío = no cambiar)" : "Contraseña", type: "password" },
@@ -952,7 +1033,7 @@ async function viewStorages() {
 
 // ---------------- ajustes: email ----------------
 async function viewSettings() {
-  const [s, emails, tpls] = await Promise.all([api("GET", "/admin/settings"), api("GET", "/admin/emails"), api("GET", "/templates")]);
+  const [s, emails, tpls, keys] = await Promise.all([api("GET", "/admin/settings"), api("GET", "/admin/emails"), api("GET", "/templates"), api("GET", "/admin/apikeys")]);
   const tplOpts = [{ value: "", label: "— sin configurar —" }, ...tpls.map((t) => ({ value: String(t.id), label: t.name }))];
   const bool = (v) => v === true || v === "true";
   shell("/admin/settings", `<h1>Ajustes</h1>
@@ -977,6 +1058,12 @@ async function viewSettings() {
     <div class="card"><h2>Enviar email de prueba</h2><form id="test" class="row" style="flex-wrap:nowrap">
       <input name="to" type="email" required value="${esc(ME.email)}"><button class="btn" style="white-space:nowrap">Enviar prueba</button></form>
       <p class="muted" style="margin-bottom:0">Guarda los ajustes antes de probar.</p></div>
+    <div class="card"><h2>Claves de API de todos los usuarios</h2>${keys.length ? `<div class="table-wrap"><table><thead><tr><th>Usuario</th><th>Nombre</th><th>Permisos</th><th>Último uso</th><th></th></tr></thead><tbody>
+      ${keys.map((k) => `<tr><td>${esc(k.user)} ${k.is_admin ? badge("admin") : ""}</td><td><b>${esc(k.name)}</b><div class="mono muted" style="font-size:12px">${esc(k.prefix)}</div></td>
+        <td>${k.read_only ? "solo lectura" : "lectura y escritura"}${k.allowed_ips ? `<div class="muted" style="font-size:12px">desde ${esc(k.allowed_ips)}</div>` : `<div style="font-size:12px;color:var(--warn)">desde cualquier IP</div>`}</td>
+        <td class="muted" style="font-size:12px">${k.last_used_at ? fmtDate(k.last_used_at) + " · " + esc(k.last_used_ip) : "nunca"}</td>
+        <td style="text-align:right"><button class="btn sm danger" data-revoke="${k.id}">Revocar</button></td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">Ningún usuario tiene claves de API.</div>`}</div>
     <div class="card"><h2>Últimos emails</h2>${emails.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Para</th><th>Asunto</th><th>Estado</th><th></th></tr></thead><tbody>
       ${emails.map((m) => `<tr><td class="muted">${fmtDate(m.created_at)}</td><td>${esc(m.to)}</td><td>${esc(m.subject)}</td>
         <td>${badge({ sent: "done", pending: "pending", failed: "failed" }[m.status], "", { sent: "enviado", pending: "pendiente", failed: "fallido" }[m.status])}
@@ -992,6 +1079,8 @@ async function viewSettings() {
     try { await api("POST", "/admin/settings/test-email", formData(e.target)); toast("Email de prueba enviado"); } catch (err) { toast(err.message, true); }
     btn.disabled = false;
   };
+  document.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = () => confirmBox("Lo que use esta clave dejará de funcionar inmediatamente.", async () => {
+    await api("DELETE", `/me/apikeys/${b.dataset.revoke}`); toast("Clave revocada"); route(); })));
   document.querySelectorAll("[data-retry]").forEach((b) => (b.onclick = async () => { await api("POST", `/admin/emails/${b.dataset.retry}/retry`); toast("Reintentando…"); setTimeout(route, 2500); }));
 }
 

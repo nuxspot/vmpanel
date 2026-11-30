@@ -8,6 +8,26 @@ HOSTNAME = r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$"
 class Login(BaseModel):
     email: str
     password: str
+    code: Optional[str] = Field(default=None, max_length=32)  # 2FA: código TOTP o de recuperación
+
+
+class PasswordConfirm(BaseModel):
+    password: str
+
+
+class TwoFactorEnable(BaseModel):
+    code: str = Field(max_length=16)
+
+
+class TwoFactorDisable(BaseModel):
+    password: str
+    code: str = Field(max_length=32)
+
+
+class ApiKeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    read_only: bool = False
+    allowed_ips: str = Field(default="", max_length=500)
 
 
 class ChangePassword(BaseModel):

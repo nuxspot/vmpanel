@@ -24,8 +24,11 @@ from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, 
                      Snapshot, Task, TrafficDaily, User)
 from .schemas import (ChangePassword, IPMacIn, IsoIn, MountIso, RescueIn, RootPassword, VMMigrate, VMResize, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
-from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
-                       user_from_token, verify_password)
+from . import totp
+from .models import ApiKey
+from .schemas import ApiKeyIn, PasswordConfirm, TwoFactorDisable, TwoFactorEnable
+from .security import (COOKIE, admin_user, current_user, hash_password, login_limiter, make_session,
+                       new_api_key, user_from_token, verify_password)
 
 logging.basicConfig(level=logging.INFO)
 migrate()
@@ -152,11 +155,41 @@ def new_task(db, vm: VM | None, user: User, action: str) -> Task:
 
 
 # ================= autenticación =================
+def check_second_factor(db, user: User, code: str) -> bool:
+    """Código TOTP (no reutilizable) o código de recuperación (de un solo uso)."""
+    step = totp.verify(user.totp_secret, code, user.totp_last_step)
+    if step is not None:
+        user.totp_last_step = step
+        db.commit()
+        return True
+    hashes = [h for h in (user.recovery_codes or "").split(",") if h]
+    h = totp.hash_code(code)
+    if h in hashes:
+        hashes.remove(h)
+        user.recovery_codes = ",".join(hashes)
+        db.commit()
+        return True
+    return False
+
+
 @app.post("/api/auth/login")
-def login(body: Login, response: Response, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.email == body.email.lower().strip()))
+def login(body: Login, request: Request, response: Response, db: Session = Depends(get_db)):
+    email = body.email.lower().strip()
+    keys = (f"ip:{request.client.host if request.client else '-'}", f"user:{email}")
+    login_limiter.check(*keys)
+    user = db.scalar(select(User).where(User.email == email))
     if not user or not verify_password(body.password, user.password_hash):
+        login_limiter.fail(*keys)
         raise HTTPException(401, "credenciales incorrectas")
+    if user.totp_secret:
+        if not body.code:
+            raise HTTPException(401, "2fa_required")  # la contraseña es correcta: falta el segundo paso
+        if not check_second_factor(db, user, body.code):
+            login_limiter.fail(*keys)
+            if totp.verify(user.totp_secret, body.code, 0) is not None:  # válido, pero de un intervalo ya usado
+                raise HTTPException(401, "ese código ya se ha usado: espera a que la app muestre el siguiente")
+            raise HTTPException(401, "código de verificación incorrecto")
+    login_limiter.reset(*keys)
     response.set_cookie(COOKIE, make_session(user), httponly=True, samesite="strict",
                         secure=config.COOKIE_SECURE, max_age=config.SESSION_HOURS * 3600)
     return {"ok": True}
@@ -170,7 +203,125 @@ def logout(response: Response):
 
 @app.get("/api/me")
 def me(user: User = Depends(current_user)):
-    return {"id": user.id, "email": user.email, "is_admin": user.is_admin, "notify_email": user.notify_email}
+    return {"id": user.id, "email": user.email, "is_admin": user.is_admin, "notify_email": user.notify_email,
+            "has_2fa": bool(user.totp_secret),
+            "recovery_left": len([h for h in (user.recovery_codes or "").split(",") if h])}
+
+
+def session_only(request: Request):
+    """Gestionar 2FA y claves solo desde una sesión del navegador: una clave filtrada no puede crear otras."""
+    if getattr(request.state, "api_key_id", None):
+        raise HTTPException(403, "esta operación no se puede hacer con una clave de API")
+
+
+# ---- 2FA ----
+@app.post("/api/me/2fa/setup")
+def twofa_setup(body: PasswordConfirm, request: Request, user: User = Depends(current_user),
+                db: Session = Depends(get_db)):
+    session_only(request)
+    if not verify_password(body.password, user.password_hash):
+        raise HTTPException(400, "contraseña incorrecta")
+    if user.totp_secret:
+        raise HTTPException(409, "el 2FA ya está activado")
+    user.totp_pending = totp.new_secret()
+    db.commit()
+    uri = totp.uri(user.totp_pending, user.email, notify.get_settings(db).get("mail_from_name") or "VMPanel")
+    return {"secret": user.totp_pending, "uri": uri, "qr_svg": totp.qr_svg(uri)}
+
+
+@app.post("/api/me/2fa/enable")
+def twofa_enable(body: TwoFactorEnable, request: Request, user: User = Depends(current_user),
+                 db: Session = Depends(get_db)):
+    session_only(request)
+    if not user.totp_pending:
+        raise HTTPException(409, "primero inicia la configuración")
+    step = totp.verify(user.totp_pending, body.code)
+    if step is None:
+        raise HTTPException(400, "código incorrecto: revisa que la hora del móvil sea correcta")
+    codes = totp.new_recovery_codes()
+    user.totp_secret, user.totp_pending, user.totp_last_step = user.totp_pending, None, step
+    user.recovery_codes = ",".join(totp.hash_code(c) for c in codes)
+    db.add(Task(user_id=user.id, action="2fa-enable", status="done", message=user.email))
+    db.commit()
+    return {"recovery_codes": codes}
+
+
+@app.post("/api/me/2fa/disable")
+def twofa_disable(body: TwoFactorDisable, request: Request, user: User = Depends(current_user),
+                  db: Session = Depends(get_db)):
+    session_only(request)
+    if not user.totp_secret:
+        raise HTTPException(409, "el 2FA no está activado")
+    if not verify_password(body.password, user.password_hash) or not check_second_factor(db, user, body.code):
+        raise HTTPException(400, "contraseña o código incorrectos")
+    user.totp_secret, user.totp_pending, user.recovery_codes, user.totp_last_step = None, None, "", 0
+    db.add(Task(user_id=user.id, action="2fa-disable", status="done", message=user.email))
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/me/2fa/recovery")
+def twofa_new_recovery(body: TwoFactorDisable, request: Request, user: User = Depends(current_user),
+                       db: Session = Depends(get_db)):
+    session_only(request)
+    if not user.totp_secret:
+        raise HTTPException(409, "el 2FA no está activado")
+    if not verify_password(body.password, user.password_hash) or not check_second_factor(db, user, body.code):
+        raise HTTPException(400, "contraseña o código incorrectos")
+    codes = totp.new_recovery_codes()
+    user.recovery_codes = ",".join(totp.hash_code(c) for c in codes)
+    db.commit()
+    return {"recovery_codes": codes}
+
+
+# ---- claves de API ----
+def apikey_out(k: ApiKey, with_user=False) -> dict:
+    d = {"id": k.id, "name": k.name, "prefix": f"vmp_{k.prefix}_…", "read_only": k.read_only,
+         "allowed_ips": k.allowed_ips, "created_at": iso(k.created_at), "last_used_at": iso(k.last_used_at),
+         "last_used_ip": k.last_used_ip}
+    if with_user:
+        d.update(user=k.user.email, is_admin=k.user.is_admin)
+    return d
+
+
+def check_allowed_ips(text: str) -> str:
+    items = [x.strip() for x in text.split(",") if x.strip()]
+    for x in items:
+        try:
+            ipaddress.ip_network(x, strict=False)
+        except ValueError:
+            raise HTTPException(400, f"IP o red inválida: {x}")
+    return ", ".join(items)
+
+
+@app.get("/api/me/apikeys")
+def my_apikeys(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    session_only(request)
+    return [apikey_out(k) for k in db.scalars(select(ApiKey).where(ApiKey.user_id == user.id).order_by(ApiKey.id))]
+
+
+@app.post("/api/me/apikeys")
+def create_apikey(body: ApiKeyIn, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    session_only(request)
+    key, prefix, key_hash = new_api_key()
+    k = ApiKey(user_id=user.id, name=body.name.strip(), prefix=prefix, key_hash=key_hash, read_only=body.read_only,
+               allowed_ips=check_allowed_ips(body.allowed_ips))
+    db.add(k)
+    db.add(Task(user_id=user.id, action="apikey-create", status="done", message=k.name))
+    db.commit()
+    return {"key": key, **apikey_out(k)}
+
+
+@app.delete("/api/me/apikeys/{key_id}")
+def delete_apikey(key_id: int, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    session_only(request)
+    k = db.get(ApiKey, key_id)
+    if not k or (k.user_id != user.id and not user.is_admin):
+        raise HTTPException(404, "clave no encontrada")
+    db.delete(k)
+    db.add(Task(user_id=user.id, action="apikey-revoke", status="done", message=k.name))
+    db.commit()
+    return {"ok": True}
 
 
 @app.post("/api/me/notifications")
@@ -1079,7 +1230,24 @@ USER_F = ("id", "email", "is_admin", "max_vms")
 
 @app.get("/api/admin/users", dependencies=admin)
 def list_users(db: Session = Depends(get_db)):
-    return [row(u, *USER_F) | {"vms": len(u.vms)} for u in db.scalars(select(User).order_by(User.id))]
+    return [row(u, *USER_F) | {"vms": len(u.vms), "has_2fa": bool(u.totp_secret)}
+            for u in db.scalars(select(User).order_by(User.id))]
+
+
+@app.post("/api/admin/users/{user_id}/2fa/reset")
+def admin_reset_2fa(user_id: int, request: Request, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Para quien perdió el móvil y los códigos de recuperación."""
+    session_only(request)
+    u = get_or_404(db, User, user_id)
+    u.totp_secret, u.totp_pending, u.recovery_codes, u.totp_last_step = None, None, "", 0
+    db.add(Task(user_id=me.id, action="2fa-reset", status="done", message=u.email))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/admin/apikeys", dependencies=admin)
+def admin_apikeys(db: Session = Depends(get_db)):
+    return [apikey_out(k, True) for k in db.scalars(select(ApiKey).order_by(ApiKey.id))]
 
 
 @app.post("/api/admin/users", dependencies=admin)
@@ -1115,6 +1283,8 @@ def delete_user(user_id: int, me: User = Depends(admin_user), db: Session = Depe
         raise HTTPException(400, "no puedes borrarte a ti mismo")
     if u.vms:
         raise HTTPException(409, "el usuario tiene VMs")
+    for k in db.scalars(select(ApiKey).where(ApiKey.user_id == u.id)):
+        db.delete(k)
     db.delete(u)
     db.commit()
     return {"ok": True}
