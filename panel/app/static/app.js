@@ -244,13 +244,14 @@ async function viewVM(id) {
           <div>IPv4</div><div class="mono">${esc(vm.ipv4 || "—")}${vm.gateway ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway)}</div>` : ""}</div>
           <div>IPv6</div><div class="mono">${esc(vm.ipv6 || "—")}${vm.gateway6 ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway6)}</div>` : ""}
             ${ME.is_admin ? `<div style="font-family:system-ui;margin-top:4px">${vm.ipv6 ? `<button class="btn sm" id="ip6-del">Quitar IPv6</button>` : `<button class="btn sm" id="ip6-add">Asignar IPv6</button>`}</div>` : ""}
-            ${vm.ips_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn);margin-top:4px">⚠ las IPs han cambiado: se aplican dentro de la VM al reinstalarla</div>` : ""}</div>
+            ${vm.ips_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn);margin-top:4px">⚠ las IPs han cambiado y aún no están configuradas dentro de la VM.${ME.is_admin && !locked && vm.status === "running" ? ` <button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : ""}</div>` : ""}</div>
           <div>Sistema</div><div>${esc(vm.os || "—")}</div>
           <div>Plan</div><div>${esc(vm.plan || "—")}</div>
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
-          <div>Usuario SSH</div><div class="mono">root</div>
-          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Modo de red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
+          <div>Usuario SSH</div><div><span class="mono">root</span> <button class="btn sm" id="rootpw" ${locked || vm.status !== "running" ? "disabled" : ""}>Cambiar contraseña</button></div>
+          <div>Agente QEMU</div><div id="guest" class="muted">${vm.status === "running" ? "comprobando…" : "—"}</div>
+          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Modo de red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual (se aplica reiniciando la VM).${ME.is_admin && !locked && vm.status === "running" ? ` <button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : ""}</div>` : ""}</div>` : ""}
         </div></div>
         <div class="card"><h2>Reinstalar sistema operativo</h2>
           <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
@@ -312,6 +313,17 @@ async function viewVM(id) {
       try { await api("POST", `/vms/${id}/backups`); toast("Backup en curso. Puede tardar varios minutos."); refreshLists(); }
       catch (e) { toast(e.message, true); }
     };
+    $("#rootpw").onclick = () => formModal("Cambiar contraseña de root", [
+      { name: "password", label: "Nueva contraseña (vacío = generar una)", type: "password", full: true }], null, async (d) => {
+        const r = await api("POST", `/vms/${id}/password`, d);
+        closeModal(); showSecret("Nueva contraseña de root", r.password);
+      }, "Cambiar");
+    document.querySelectorAll("[data-applynet]").forEach((b) => (b.onclick = () => confirmBox(
+      vm.mac_pending ? "Se configurará la red dentro de la VM y se reiniciará para cambiar su MAC (unos segundos sin servicio)."
+        : "Se configurará la red dentro de la VM sin reiniciarla (corte de red de unos segundos).", async () => {
+        await api("POST", `/admin/vms/${id}/apply-network`); toast("Aplicando la red…"); vm = await api("GET", `/vms/${id}`); render();
+      }, false)));
+    loadGuest();
     loadTasks(); loadStats(); refreshLists(); loadTraffic();
   };
 
@@ -360,6 +372,15 @@ async function viewVM(id) {
       await api("DELETE", `/vms/${id}/backups/${b.dataset.del}`); refreshLists();
     })));
     return r.items;
+  }
+
+  async function loadGuest() {
+    const el = $("#guest"); if (!el || vm.status !== "running") return;
+    const g = await api("GET", `/vms/${id}/guest`).catch(() => ({ available: false }));
+    if (!$("#guest")) return;
+    $("#guest").innerHTML = g.available ? `${badge("running", "", "activo")} <span class="muted">${esc(g.os || "")}</span>`
+      : `<span class="muted">no disponible</span> <span class="muted" style="font-size:12px">(sin él no se puede cambiar la contraseña ni la red sin reinstalar)</span>`;
+    if (!g.available) { const b = $("#rootpw"); if (b) { b.disabled = true; b.title = "Requiere el agente de QEMU dentro de la VM"; } }
   }
 
   let tick = 0, showTable = false;
@@ -655,9 +676,9 @@ async function viewIPs(openPool) {
       <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>IP</th><th>MAC virtual</th><th>Servidor</th><th></th></tr></thead><tbody>
       ${ips.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
         <td class="mono">${i.mac ? esc(i.mac) : `<span class="muted" style="font-family:system-ui">${p.require_mac ? "sin MAC — no se asignará" : "—"}</span>`}
-          ${i.mac_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn)">⚠ la VM usa otra MAC hasta que se reinstale</div>` : ""}</td>
+          ${i.mac_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn)">⚠ la VM aún usa otra MAC (aplícala desde la ficha de la VM o al reinstalar)</div>` : ""}</td>
         <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : i.stale_on
-          ? `<span style="color:var(--warn)">en cuarentena: ${esc(i.stale_on)} aún la tiene configurada (hasta que se reinstale)</span>` : `<span class="muted">libre</span>`}</td>
+          ? `<span style="color:var(--warn)">en cuarentena: ${esc(i.stale_on)} aún la tiene configurada (hasta aplicar su red o reinstalarla)</span>` : `<span class="muted">libre</span>`}</td>
         <td style="text-align:right"><button class="btn sm" data-mac="${i.id}">${i.mac ? "Cambiar MAC" : "Poner MAC"}</button></td></tr>`).join("")}
       </tbody></table></div></div>`;
     $("#iplist").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -672,7 +693,7 @@ async function viewIPs(openPool) {
         try {
           const r = await api("POST", `/admin/ippools/${poolId}/macs`, { text: box.querySelector("#macs").value });
           closeModal();
-          toast(`${r.updated} MACs asignadas` + (r.pending ? ` · ${r.pending} VMs las usarán al reinstalarse` : ""));
+          toast(`${r.updated} MACs asignadas` + (r.pending ? ` · ${r.pending} VMs tienen el cambio pendiente de aplicar` : ""));
           await viewIPs(poolId);
         } catch (e) { toast(e.message, true); }
       };
@@ -682,7 +703,7 @@ async function viewIPs(openPool) {
       formModal(`MAC virtual de ${ip.address}`, [{ name: "mac", label: "MAC (vacío = quitar)", placeholder: "00:50:56:00:12:34", full: true }], ip, async (d) => {
         const r = await api("PUT", `/admin/ips/${ip.id}`, d);
         closeModal();
-        toast(r.mac_pending ? `MAC guardada. ${ip.vm} la usará cuando se reinstale.` : "MAC guardada");
+        toast(r.mac_pending ? `MAC guardada. Aplícala en ${ip.vm} con «Aplicar ahora» o al reinstalar.` : "MAC guardada");
         await viewIPs(poolId);
       });
     }));

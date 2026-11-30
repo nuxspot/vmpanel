@@ -149,6 +149,45 @@ async def reinstall_vm(uuid: str, body: CreateVM):
     return {"ok": True}
 
 
+class PasswordIn(BaseModel):
+    password: str = Field(min_length=8, max_length=128)
+
+
+class NetworkIn(BaseModel):
+    """Red completa de la VM (lo que tendría si se reinstalara)."""
+    mac: str = Field(pattern=r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+    ip: Optional[str] = None
+    prefix: int = 24
+    gateway: Optional[str] = None
+    ip6: Optional[str] = None
+    prefix6: int = Field(default=64, ge=1, le=128)
+    gateway6: Optional[str] = None
+    dns: list[str] = ["1.1.1.1", "8.8.8.8"]
+    network_mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
+
+
+@app.get("/vms/{uuid}/guest", dependencies=[Depends(auth)])
+async def guest_info(uuid: str):
+    return await run_in_threadpool(_run, driver.guest_info, valid_uuid(uuid))
+
+
+@app.post("/vms/{uuid}/password", dependencies=[Depends(auth)])
+async def set_password(uuid: str, body: PasswordIn):
+    await run_in_threadpool(_run, driver.set_password, valid_uuid(uuid), body.password)
+    return {"ok": True}
+
+
+@app.post("/vms/{uuid}/network", dependencies=[Depends(auth)])
+async def apply_network(uuid: str, body: NetworkIn):
+    valid_uuid(uuid)
+    spec = VMSpec(uuid=uuid, hostname="-", vcpus=1, ram_mb=256, disk_gb=1, template="-", **body.model_dump())
+
+    def job():
+        flush_traffic(uuid)  # si cambia la MAC la VM se reinicia y su tap se recrea
+        return driver.apply_network(uuid, spec)
+    return {"job_id": start_job(uuid, job)}
+
+
 class NetSpeedIn(BaseModel):
     mbps: int = Field(ge=0, le=100000)
 

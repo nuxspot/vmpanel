@@ -153,6 +153,10 @@ class NotifyPrefs(BaseModel):
     notify_email: bool
 
 
+class RootPassword(BaseModel):
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)  # None = generar
+
+
 class SnapshotCreate(BaseModel):
     description: str = Field(default="", max_length=200)
 

@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import libvirt  # python3-libvirt
 
-from .. import config, nwfilters, routing
+from .. import config, guest, guestnet, nwfilters, routing
 from ..cloudinit import build_seed_iso
 from .base import DriverError, VMSpec, backup_path, check_snap_name, qemu_img, virtual_size
 
@@ -173,6 +173,119 @@ class LibvirtDriver:
     def reinstall(self, spec: VMSpec):
         self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
+
+    # ---------- agente de QEMU: contraseña y red sin reinstalar ----------
+    def guest_info(self, uuid: str) -> dict:
+        conn = self._conn()
+        try:
+            return guest.info(self._dom(conn, uuid))
+        finally:
+            conn.close()
+
+    def set_password(self, uuid: str, password: str):
+        conn = self._conn()
+        try:
+            guest.set_password(self._dom(conn, uuid), "root", password)
+        finally:
+            conn.close()
+
+    def apply_network(self, uuid: str, spec: VMSpec) -> dict:
+        """Cambia IPs/MAC de una VM encendida sin reinstalarla (necesita el agente de QEMU dentro)."""
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            guest.require(dom)
+            root = ET.fromstring(dom.XMLDesc(0))
+            iface = root.find("./devices/interface")
+            current_mode = "routed" if iface.get("type") == "ethernet" else "bridge"
+            if spec.network_mode != current_mode:
+                raise DriverError("cambiar entre modo bridge y enrutado requiere reinstalar la VM")
+            old_mac = iface.find("mac").get("address").lower()
+            mac_change = spec.mac.lower() != old_mac
+            if spec.network_mode == "routed" and not ((spec.ip and spec.gateway) or (spec.ip6 and spec.gateway6)):
+                raise DriverError("el modo enrutado necesita una IP y el gateway de las VMs")
+
+            # 1) dentro de la VM (si cambia la MAC solo se escribe: se aplica al arrancar con la MAC nueva)
+            if spec.ip6:
+                nwfilters.ensure(conn)
+            if not mac_change:
+                self._update_host_network(dom, spec)  # rutas nuevas antes de que la VM cambie de IP
+            code, out, err = guest.run_script(dom, guestnet.build_script(spec, old_mac, apply=not mac_change))
+            if code != 0:
+                if not mac_change:
+                    self._restore_host_network(dom, root)
+                raise DriverError(f"no se pudo cambiar la red dentro de la VM: {(err or out).strip()[-300:]}")
+
+            # 2) cambio de MAC: apagar ordenadamente, redefinir con la MAC nueva y arrancar
+            if mac_change:
+                self._shutdown_wait(dom)
+                xml = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
+                conn.defineXML(self._with_network(xml, spec))
+                dom = conn.lookupByName(_dom_name(uuid))
+                dom.create()
+                self._after_start(dom)
+            return {"ok": True, "rebooted": mac_change, "detail": out.strip()[-300:]}
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    def _with_network(self, domain_xml: str, spec: VMSpec) -> str:
+        """Devuelve el XML del dominio con la MAC, el filtro y los metadatos de red de spec."""
+        root = ET.fromstring(domain_xml)
+        iface = root.find("./devices/interface")
+        iface.find("mac").set("address", spec.mac)
+        for fr in iface.findall("filterref"):
+            iface.remove(fr)
+        ref = nwfilters.filterref_xml(spec.ip, spec.ip6)
+        if ref:
+            iface.append(ET.fromstring(ref))
+        md = root.find("metadata")
+        if md is not None:
+            for el in list(md):
+                if el.tag.startswith(f"{{{routing.NS}}}"):
+                    md.remove(el)
+        if spec.network_mode == "routed":
+            if md is None:
+                md = ET.SubElement(root, "metadata")
+            md.append(ET.fromstring(routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6)))
+        return ET.tostring(root, encoding="unicode")
+
+    def _update_host_network(self, dom, spec: VMSpec):
+        """Sin reiniciar: filtro anti-suplantación con las IPs nuevas, metadatos y rutas (modo enrutado)."""
+        flags = libvirt.VIR_DOMAIN_AFFECT_LIVE | libvirt.VIR_DOMAIN_AFFECT_CONFIG
+        new_xml = self._with_network(dom.XMLDesc(0), spec)
+        new_iface = ET.tostring(ET.fromstring(new_xml).find("./devices/interface"), encoding="unicode")
+        dom.updateDeviceFlags(new_iface, flags)
+        if spec.network_mode == "routed":
+            md = routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6)
+            dom.setMetadata(libvirt.VIR_DOMAIN_METADATA_ELEMENT, md, "vmpanel", routing.NS, flags)
+        else:
+            dom.setMetadata(libvirt.VIR_DOMAIN_METADATA_ELEMENT, None, None, routing.NS, flags)
+        if spec.network_mode == "routed":  # rutas nuevas y fuera las viejas (sin depender de releer el XML)
+            routing.apply(routing.tap_name(spec.uuid), spec.ip, spec.gateway, spec.ip6, spec.gateway6)
+
+    def _restore_host_network(self, dom, old_root):
+        try:
+            flags = libvirt.VIR_DOMAIN_AFFECT_LIVE | libvirt.VIR_DOMAIN_AFFECT_CONFIG
+            dom.updateDeviceFlags(ET.tostring(old_root.find("./devices/interface"), encoding="unicode"), flags)
+            md = old_root.find(f"./metadata/{{{routing.NS}}}net")
+            if md is not None:
+                dom.setMetadata(libvirt.VIR_DOMAIN_METADATA_ELEMENT, ET.tostring(md, encoding="unicode"),
+                                "vmpanel", routing.NS, flags)
+            self._after_start(dom)
+        except Exception as e:  # noqa: BLE001
+            log.warning("no se pudo restaurar la red del host: %s", e)
+
+    def _shutdown_wait(self, dom, timeout=90):
+        if not dom.isActive():
+            return
+        dom.shutdown()
+        deadline = time.monotonic() + timeout
+        while dom.isActive() and time.monotonic() < deadline:
+            time.sleep(1)
+        if dom.isActive():
+            dom.destroy()  # no respondió al apagado ordenado
 
     # ---------- red enrutada ----------
     def _after_start(self, dom):

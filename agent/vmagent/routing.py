@@ -138,7 +138,24 @@ def apply(tap: str, ip=None, gateway=None, ip6=None, gateway6=None) -> bool:
             _ip("-6", "route", "replace", f"{ip6}/128", "dev", tap)
             for dev in uplinks(6) or uplinks(4):
                 _ip("-6", "neigh", "replace", "proxy", ip6, "dev", dev)
+        _prune_routes(tap, {ip} if ip else set(), {ip6} if ip6 else set())
         return True
+
+
+def _prune_routes(tap: str, keep4: set, keep6: set):
+    """Quita rutas de host hacia la tap que ya no corresponden (cambio de IP en caliente)."""
+    for fam, keep in ((4, keep4), (6, keep6)):
+        out = _ip("-j", f"-{fam}", "route", "show", "dev", tap, check=False).stdout or "[]"
+        for r in json.loads(out):
+            dst = r.get("dst", "")
+            try:
+                net = ipaddress.ip_network(dst if "/" in dst else f"{dst}/{32 if fam == 4 else 128}", strict=False)
+            except ValueError:
+                continue  # "default", etc.
+            if net.prefixlen != net.max_prefixlen or net.network_address.is_link_local:
+                continue  # solo rutas de host que pusimos nosotros (no fe80::/64 ni otras)
+            if str(net.network_address) not in {str(ipaddress.ip_address(k)) for k in keep}:
+                _ip(f"-{fam}", "route", "del", str(net), "dev", tap, check=False)
 
 
 # ---------------- proxy NDP: limpiar entradas de VMs apagadas o borradas ----------------

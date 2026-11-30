@@ -22,7 +22,7 @@ from . import agent_client, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot,
                      Task, TrafficDaily, User)
-from .schemas import (ChangePassword, IPMacIn, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
+from .schemas import (ChangePassword, IPMacIn, RootPassword, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
@@ -431,6 +431,36 @@ def delete_backup(vm_id: int, backup_id: int, user: User = Depends(current_user)
     return {"task_id": t.id}
 
 
+# ---- agente de QEMU ----
+@app.get("/api/vms/{vm_id}/guest")
+def vm_guest(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    if vm.status != "running":
+        return {"available": False}
+    try:
+        return agent_client.call(vm.node, "GET", f"/vms/{vm.uuid}/guest", timeout=15)
+    except agent_client.AgentError:
+        return {"available": False}
+
+
+@app.post("/api/vms/{vm_id}/password")
+def vm_root_password(vm_id: int, body: RootPassword, user: User = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    """Cambia la contraseña de root sin reinstalar (agente de QEMU)."""
+    vm = own_vm(db, vm_id, user)
+    ensure_operable(vm, user)
+    if vm.status != "running":
+        raise HTTPException(409, "la VM tiene que estar encendida")
+    password = body.password or secrets.token_urlsafe(12)
+    try:
+        agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/password", {"password": password}, timeout=30)
+    except agent_client.AgentError as e:
+        raise HTTPException(502, str(e).split(": ", 1)[-1])
+    new_task(db, vm, user, "root-password").status = "done"
+    db.commit()
+    return {"password": password}
+
+
 @app.get("/api/templates")
 def public_templates(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return [row(t, "id", "name") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))]
@@ -642,7 +672,7 @@ def ensure_mac_not_live(db, mac: str, vm_id: int | None = None):
     other = db.scalar(select(VM).where(VM.mac == mac, VM.id != (vm_id or 0), VM.status != "stopped"))
     if other:
         raise HTTPException(409, f"la MAC {mac} la está usando {other.hostname} (encendida). "
-                                 f"Apágala o reinstálala primero para que tome su nueva MAC.")
+                                 f"Aplica primero su red (o apágala) para que tome su nueva MAC.")
 
 
 def ensure_mac_free(db, mac: str, ip_id: int | None = None):
@@ -922,7 +952,7 @@ def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None) -> IPA
         raise HTTPException(409, f"no quedan IPv{family} libres para el nodo {node.name}"
                                  + (f" en pools en modo {mode}" if mode else "") + " "
                                  "(no cuentan las IPs sin MAC en pools que la exigen, ni las que están en cuarentena porque "
-                                 "otra VM aún las tiene configuradas hasta que se reinstale)")
+                                 "otra VM aún las tiene configuradas hasta aplicar su red o reinstalarla)")
     return ip
 
 
@@ -957,6 +987,35 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     t = new_task(db, vm, me, "create")
     tasks.start(t.id, vm.id, tasks.do_create(password, body.ssh_key))
     return {"vm": vm_out(db.get(VM, vm.id), True), "task_id": t.id, "password": password}
+
+
+@app.post("/api/admin/vms/{vm_id}/apply-network")
+def admin_apply_network(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Aplica las IPs/MAC pendientes sin reinstalar (con el agente de QEMU de la VM)."""
+    vm = get_or_404(db, VM, vm_id)
+    ensure_operable(vm, me)
+    if vm.status != "running":
+        raise HTTPException(409, "la VM tiene que estar encendida")
+    mac = tasks.target_mac(vm)
+    if mac != vm.mac:
+        ensure_mac_not_live(db, mac, vm.id)
+    vm.status = "restoring"  # bloquea otras acciones mientras dura (con cambio de MAC se reinicia)
+    db.commit()
+    t = new_task(db, vm, me, "network-apply")
+
+    def on_fail(db2, err):
+        # el agente deshace el cambio si falla, pero si ya había apagado la VM (cambio de MAC) puede
+        # haberse quedado apagada: preguntar al nodo en vez de suponer
+        v = db2.get(VM, vm.id)
+        if v and v.status == "error":
+            try:
+                st = agent_client.call(v.node, "GET", f"/vms/{v.uuid}", timeout=10)["state"]
+                v.status = st if st in ("running", "stopped") else "error"
+            except agent_client.AgentError:
+                pass
+            db2.commit()
+    tasks.start(t.id, vm.id, tasks.do_apply_network(), on_fail)
+    return {"task_id": t.id}
 
 
 @app.post("/api/admin/vms/{vm_id}/ipv6")

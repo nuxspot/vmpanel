@@ -184,3 +184,37 @@ class MockDriver:
             d = self._load()
             self._vm(d, uuid)["net_speed_mbps"] = mbps
             self._save(d)
+
+    # ---- agente de QEMU simulado ----
+    def guest_info(self, uuid):
+        v = self._vm(self._load(), uuid)
+        if v["state"] != "running" or os.environ.get("VMAGENT_MOCK_NO_GUEST"):
+            return {"available": False}
+        return {"available": True, "os": "Ubuntu 24.04.1 LTS", "hostname": "mock"}
+
+    def _require_guest(self, uuid):
+        if not self.guest_info(uuid)["available"]:
+            raise DriverError("la VM no tiene el agente de QEMU activo (qemu-guest-agent)")
+
+    def set_password(self, uuid, password):
+        self._require_guest(uuid)
+        with _lock:
+            d = self._load()
+            self._vm(d, uuid)["password_changed"] = int(time.time())
+            self._save(d)
+
+    def apply_network(self, uuid, spec):
+        self._require_guest(uuid)
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            old = v.get("net", {})
+            if old.get("mode") and old["mode"] != spec.network_mode:
+                raise DriverError("cambiar entre modo bridge y enrutado requiere reinstalar la VM")
+            rebooted = bool(old.get("mac")) and old["mac"] != spec.mac
+            v["net"] = {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix, "gateway": spec.gateway,
+                        "mac": spec.mac, "ip6": spec.ip6, "prefix6": spec.prefix6 if spec.ip6 else None,
+                        "gateway6": spec.gateway6}
+            self._save(d)
+        time.sleep(1)
+        return {"ok": True, "rebooted": rebooted}

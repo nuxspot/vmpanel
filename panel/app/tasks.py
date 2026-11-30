@@ -97,6 +97,28 @@ def do_reinstall(password, ssh_key):
     return fn
 
 
+NET_KEYS = ("mac", "ip", "prefix", "gateway", "ip6", "prefix6", "gateway6", "dns", "network_mode")
+
+
+def target_mac(vm: VM) -> str:
+    """MAC que debe tener la VM: la virtual de su IPv4 si la hay; si no, la actual."""
+    return vm.ipv4.mac if vm.ipv4 and vm.ipv4.mac else vm.mac
+
+
+def do_apply_network():
+    """Aplica IPs/MAC pendientes sin reinstalar (agente de QEMU dentro de la VM)."""
+    def fn(db, vm: VM):
+        sig, mac = vm.net_signature, target_mac(vm)
+        spec = build_spec(vm, None, None)
+        spec["mac"] = mac
+        body = {k: spec[k] for k in NET_KEYS if spec.get(k) is not None}
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/network", body)["job_id"]
+        agent_client.wait_job(vm.node, job, timeout=600)
+        vm.net_applied, vm.mac, vm.status = sig, mac, "running"
+        db.commit()
+    return fn
+
+
 def do_delete():
     def fn(db, vm: VM):
         for b in vm.backups:  # las copias remotas no viven en el nodo: borrarlas antes

@@ -40,6 +40,7 @@ en el navegador.
 - **Snapshots**: puntos de restauración rápidos para volver atrás en segundos.
 - **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
 - **Tráfico**: consumo del mes con gráfico diario, historial de 6 meses y avisos al 80 % y al 100 %.
+- **Cambio de la contraseña de root sin reinstalar** (con el agente de QEMU).
 - **Avisos por email**, que cada cliente puede desactivar en «Mi cuenta».
 - Cambio de contraseña de la cuenta.
 
@@ -252,6 +253,35 @@ borre. Así nunca hay dos VMs con la misma IP configurada. La lista de IPs del p
 No se puede cambiar el modo de un pool que tiene IPs asignadas. Para pasar VMs de un modo a otro, crea un pool
 nuevo y reinstálalas en él.
 
+## Agente de QEMU: cambios sin reinstalar
+
+Las VMs nuevas instalan `qemu-guest-agent` en el primer arranque, mediante cloud-init. En Alma y Rocky también
+se desbloquean las funciones que vienen bloqueadas de serie. Con él, el nodo puede actuar dentro de la VM
+por un canal interno, sin red ni SSH:
+
+- **Cambiar la contraseña de root**, desde la ficha de la VM. Lo puede hacer el propio cliente.
+- **Aplicar cambios de red sin reinstalar** (IPv4, IPv6 o MAC virtual), con el botón «Aplicar ahora sin
+  reinstalar» que aparece cuando hay un cambio pendiente:
+  - **En la VM:** detecta si usa netplan (Ubuntu, Debian 13), NetworkManager (Alma, Rocky) o ifupdown (Debian 12),
+    escribe la configuración equivalente a la de cloud-init y la aplica. Si falla, restaura la anterior.
+  - **En el nodo:** actualiza el filtro anti-suplantación y, en modo enrutado, las rutas (quita las de las IPs
+    antiguas) y los metadatos.
+  - **Si cambia la MAC:** escribe la configuración dentro de la VM, la apaga ordenadamente, le cambia la MAC y la
+    vuelve a encender.
+  - **Cambiar entre modo bridge y enrutado** sigue requiriendo reinstalar.
+
+**VMs creadas con versiones anteriores del panel:** no tienen el agente. Instálalo dentro de la VM:
+
+```bash
+apt install -y qemu-guest-agent && systemctl start qemu-guest-agent
+```
+
+En Alma o Rocky usa `dnf install -y qemu-guest-agent` y vacía `FILTER_RPC_ARGS` en `/etc/sysconfig/qemu-ga`.
+La alternativa es reinstalar la VM. La ficha de la VM indica si el agente está activo.
+
+**Seguridad:** el agente permite que el nodo ejecute órdenes como root dentro de la VM. Es lo mismo que hacen
+Proxmox y Virtualizor, y quien controla el nodo ya controla la VM igualmente (su disco y su memoria).
+
 ## Contador de tráfico mensual
 
 - **Cómo se mide.** Cada minuto el agente lee los contadores de la interfaz de red de cada VM en el host. Los acumula
@@ -322,7 +352,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
 - [x] MAC virtual por IP (Hetzner, OVH…).
 - [x] Modo de red enrutado sin bridge (IPv4 e IPv6).
-- [ ] Aplicar cambios de IP o MAC sin reinstalar la VM (con el agente de QEMU dentro de la VM).
+- [x] Aplicar cambios de IP o MAC sin reinstalar la VM, y cambiar la contraseña de root (agente de QEMU).
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

@@ -35,9 +35,15 @@ def build_user_data(spec: VMSpec) -> str:
         "    content: |",
         "      PermitRootLogin yes",
         "      PasswordAuthentication yes",
+        # agente de QEMU: permite al panel cambiar la contraseña o la red sin reinstalar
+        "packages: [qemu-guest-agent]",
         "runcmd:",
         "  - [systemctl, restart, ssh]",
         "  - [systemctl, restart, sshd]",
+        # Alma/Rocky/RHEL traen el agente con guest-exec/guest-file bloqueados: desbloquear
+        "  - [sh, -c, 'if [ -f /etc/sysconfig/qemu-ga ]; then sed -i -E \"s/^(BLACKLIST_RPC|FILTER_RPC_ARGS)=.*/\\\\1=/\" /etc/sysconfig/qemu-ga; fi']",
+        "  - [systemctl, enable, --now, qemu-guest-agent]",
+        "  - [systemctl, restart, qemu-guest-agent]",
         "growpart:", "  mode: auto", "  devices: ['/']",
     ]
     return "\n".join(lines) + "\n"
