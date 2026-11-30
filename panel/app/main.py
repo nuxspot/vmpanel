@@ -1615,7 +1615,11 @@ def admin_options(db: Session = Depends(get_db)):
     return {"users": [row(u, "id", "email") for u in db.scalars(select(User))],
             "plans": [row(p, *PLAN_F) for p in db.scalars(select(Plan))],
             "templates": [row(t, "id", "name") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))],
-            "nodes": [row(n, "id", "name") for n in db.scalars(select(Node).where(Node.enabled))]}
+            "nodes": [row(n, "id", "name") for n in db.scalars(select(Node).where(Node.enabled))],
+            # para explicar por qué no se puede crear: existen pero están desactivados
+            "disabled": {"nodes": db.scalar(select(func.count()).select_from(Node).where(~Node.enabled)),
+                         "templates": db.scalar(select(func.count()).select_from(OSTemplate)
+                                                .where(~OSTemplate.enabled))}}
 
 
 # ================= backups automáticos =================

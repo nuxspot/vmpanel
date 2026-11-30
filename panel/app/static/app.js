@@ -30,7 +30,7 @@ function toast(msg, err = false) {
   t.textContent = msg;
   t.className = "toast" + (err ? " err" : "");
   clearTimeout(t._h);
-  t._h = setTimeout(() => t.classList.add("hidden"), 4000);
+  t._h = setTimeout(() => t.classList.add("hidden"), Math.max(4000, msg.length * 70));  // tiempo para leerlo
 }
 
 function modal(html) {
@@ -595,7 +595,7 @@ function nodesTable(nodes, actions) {
   if (!nodes.length) return `<div class="empty">Sin nodos. Añade uno en «Nodos».</div>`;
   const pct = (u, l) => (l ? `${u} / ${l} <div class="bar"><i style="width:${Math.min(100, (u / l) * 100)}%"></i></div>` : `${u}`);
   return `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Estado</th><th>VMs</th><th>vCPU</th><th>RAM (MB)</th><th>Disco (GB)</th>${actions ? "<th></th>" : ""}</tr></thead><tbody>
-    ${nodes.map((n) => `<tr><td><b>${esc(n.name)}</b><div class="muted mono" style="font-size:12px">${esc(n.api_url)}</div></td>
+    ${nodes.map((n) => `<tr><td><b>${esc(n.name)}</b> ${n.enabled ? "" : badge("stopped", "", "deshabilitado")}<div class="muted mono" style="font-size:12px">${esc(n.api_url)}</div></td>
       <td id="health-${n.id}"><span class="badge">comprobando…</span></td><td>${n.usage.vms}</td>
       <td>${pct(n.usage.vcpus, n.cpu_limit)}</td><td>${pct(n.usage.ram_mb, n.ram_limit_mb)}</td><td>${pct(n.usage.disk_gb, n.disk_limit_gb)}</td>
       ${actions ? `<td style="text-align:right;white-space:nowrap"><button class="btn sm" data-edit="${n.id}">Editar</button> <button class="btn sm danger" data-del="${n.id}">Borrar</button></td>` : ""}</tr>`).join("")}
@@ -618,7 +618,12 @@ async function viewAdminVMs() {
     <div class="card">${vmTable(vms, true)}</div>`);
   $("#new").onclick = async () => {
     const o = await api("GET", "/admin/options");
-    if (!o.plans.length || !o.templates.length || !o.nodes.length) return toast("Primero crea al menos un nodo, un plan y una plantilla", true);
+    const missing = [];
+    if (!o.nodes.length) missing.push(o.disabled?.nodes ? `hay ${o.disabled.nodes} nodo(s) pero deshabilitado(s): actívalo en Nodos → Editar → «Habilitado para nuevas VMs»` : "crea un nodo (Nodos)");
+    if (!o.plans.length) missing.push("crea un plan (Planes)");
+    if (!o.templates.length) missing.push(o.disabled?.templates ? `hay ${o.disabled.templates} plantilla(s) pero inactiva(s): actívala en Plantillas de SO → Editar → «Activa»` : "crea una plantilla de SO (Plantillas de SO)");
+    if (!o.users.length) missing.push("crea un usuario");
+    if (missing.length) return toast("Para crear un servidor: " + missing.join(" · "), true);
     formModal("Crear servidor", [
       { name: "hostname", label: "Hostname", required: true, placeholder: "srv1.ejemplo.com" },
       { name: "user_id", label: "Cliente", int: true, options: o.users.map((u) => ({ value: u.id, label: u.email })) },
