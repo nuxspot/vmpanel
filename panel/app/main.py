@@ -97,7 +97,7 @@ def vm_out(vm: VM, admin=False):
         p4 = vm.ipv4
         d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac,
                  mac_pending=bool(p4 and p4.mac and p4.mac != vm.mac),
-                 network_mode=vm.primary_ip.pool.mode if vm.primary_ip else "bridge",
+                 network_mode=vm.primary_ip.pool.mode if vm.primary_ip else "bridge", external_id=vm.external_id,
                  ips_pending=vm.net_applied is not None and vm.net_applied != vm.net_signature)
     return d
 
@@ -1229,9 +1229,53 @@ USER_F = ("id", "email", "is_admin", "max_vms")
 
 
 @app.get("/api/admin/users", dependencies=admin)
-def list_users(db: Session = Depends(get_db)):
-    return [row(u, *USER_F) | {"vms": len(u.vms), "has_2fa": bool(u.totp_secret)}
-            for u in db.scalars(select(User).order_by(User.id))]
+def list_users(email: str | None = None, db: Session = Depends(get_db)):
+    q = select(User).order_by(User.id)
+    if email:
+        q = q.where(User.email == email.lower().strip())
+    return [row(u, *USER_F) | {"vms": len(u.vms), "has_2fa": bool(u.totp_secret)} for u in db.scalars(q)]
+
+
+# ---- acceso directo (SSO) desde sistemas externos como WHMCS ----
+SSO_TOKENS: dict[str, dict] = {}
+SSO_TTL = 120
+
+
+@app.post("/api/admin/users/{user_id}/sso")
+def admin_sso(user_id: int, vm_id: int | None = None, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Enlace de un solo uso (2 minutos) que inicia sesión como ese usuario. Lo usa el área de cliente de WHMCS,
+    que ya ha autenticado al cliente. No se permite para administradores (evita escaladas)."""
+    u = get_or_404(db, User, user_id)
+    if u.is_admin:
+        raise HTTPException(403, "no se generan accesos directos para cuentas de administrador")
+    if vm_id is not None:
+        vm = db.get(VM, vm_id)
+        if not vm or vm.user_id != u.id:
+            raise HTTPException(404, "VM no encontrada")
+    now = time.time()
+    for k in [k for k, v in SSO_TOKENS.items() if v["expires"] < now]:
+        SSO_TOKENS.pop(k, None)
+    token = secrets.token_urlsafe(32)
+    SSO_TOKENS[token] = {"user_id": u.id, "vm_id": vm_id, "expires": now + SSO_TTL}
+    db.add(Task(user_id=me.id, action="sso", status="done", message=u.email))
+    db.commit()
+    return {"path": f"/api/auth/sso?token={token}", "expires_in": SSO_TTL}
+
+
+@app.get("/api/auth/sso", include_in_schema=False)
+def sso_login(token: str, db: Session = Depends(get_db)):
+    from fastapi.responses import RedirectResponse
+    t = SSO_TOKENS.pop(token, None)  # de un solo uso
+    if not t or t["expires"] < time.time():
+        return RedirectResponse("/#/login", status_code=303)
+    u = db.get(User, t["user_id"])
+    if not u:
+        return RedirectResponse("/#/login", status_code=303)
+    r = RedirectResponse(f"/#/vm/{t['vm_id']}" if t["vm_id"] else "/#/", status_code=303)
+    # strict sirve: la cookie se fija en esta respuesta y las llamadas a la API salen ya desde el propio panel
+    r.set_cookie(COOKIE, make_session(u), httponly=True, samesite="strict",
+                 secure=config.COOKIE_SECURE, max_age=config.SESSION_HOURS * 3600)
+    return r
 
 
 @app.post("/api/admin/users/{user_id}/2fa/reset")
@@ -1348,6 +1392,10 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     owner = get_or_404(db, User, body.user_id)
     plan = get_or_404(db, Plan, body.plan_id)
     tpl = get_or_404(db, OSTemplate, body.template_id)
+    if body.external_id:
+        dup = db.scalar(select(VM).where(VM.external_id == body.external_id))
+        if dup:  # p. ej. WHMCS reintentando la creación: devolver la que ya existe
+            return {"vm": vm_out(dup, True), "task_id": None, "password": None, "existing": True}
     if len(owner.vms) >= owner.max_vms:
         raise HTTPException(409, f"el usuario alcanzó su límite de {owner.max_vms} VMs")
     node = get_or_404(db, Node, body.node_id) if body.node_id else pick_node(db, plan)
@@ -1357,7 +1405,7 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     if ip and ip.mac:
         ensure_mac_not_live(db, ip.mac)
     vm = VM(uuid=str(uuidlib.uuid4()), hostname=body.hostname, user_id=owner.id, node_id=node.id,
-            plan_id=plan.id, template_id=tpl.id, mac=mac, vcpus=plan.vcpus, ram_mb=plan.ram_mb,
+            plan_id=plan.id, template_id=tpl.id, mac=mac, vcpus=plan.vcpus, ram_mb=plan.ram_mb, external_id=body.external_id,
             disk_gb=plan.disk_gb, net_speed_mbps=plan.net_speed_mbps, cpu_percent=plan.cpu_percent,
             status="creating")
     db.add(vm)

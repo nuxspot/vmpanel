@@ -16,6 +16,7 @@ en el navegador.
 | Panel | `panel/` | API REST, autenticación, base de datos, cola de tareas, frontend y proxy websocket de la consola |
 | Agente | `agent/` | Corre en cada nodo KVM: crea discos qcow2, ISO de cloud-init, define VMs en libvirt, estadísticas, proxy VNC |
 | Scripts | `scripts/` | Instaladores para Ubuntu, descarga de imágenes cloud y ejemplo de bridge |
+| WHMCS | `whmcs/` | Módulo de aprovisionamiento para vender VPS con WHMCS (ver `whmcs/README.md`) |
 
 ## Funciones
 
@@ -444,6 +445,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
 - [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.
 - [x] 2FA (TOTP) y claves de API.
-- [ ] Módulo de WHMCS y registro de auditoría.
+- [x] Módulo de WHMCS (crear, suspender, terminar, cambiar plan y contraseña, acceso directo, consumo).
+- [ ] Registro de auditoría.
 - [ ] Gráficas históricas (guardar las estadísticas en series temporales).
 - [ ] Contenedores LXC además de KVM.

@@ -142,6 +142,8 @@ class VM(Base):
     iso_id: Mapped[Optional[int]] = mapped_column(ForeignKey("isos.id"), nullable=True)  # ISO montada
     boot_iso: Mapped[bool] = mapped_column(default=False)  # arranca desde la ISO
     rescue: Mapped[bool] = mapped_column(default=False)    # en modo rescate
+    # identificador en un sistema externo (p. ej. «whmcs-123»): evita VMs duplicadas si se reintenta la creación
+    external_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
     iso: Mapped[Optional["IsoImage"]] = relationship()
 
     @property

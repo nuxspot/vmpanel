@@ -116,6 +116,7 @@ class VMCreate(BaseModel):
     assign_ipv6: bool = True  # si hay un pool IPv6 compatible con IPs libres
     password: Optional[str] = Field(default=None, min_length=8)
     ssh_key: Optional[str] = None
+    external_id: Optional[str] = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
 
 
 class VMAction(BaseModel):
