@@ -84,3 +84,23 @@ def wait_job(node: Node, job_id: str, timeout: float = 12 * 3600, interval: floa
 def ws_url(node: Node, path: str) -> str:
     base = node.api_url.rstrip("/")
     return ("wss://" + base[8:] if base.startswith("https://") else "ws://" + base.removeprefix("http://")) + path
+
+
+def open_stream(node, path: str, headers: dict | None = None, timeout: float = 60.0):
+    """Abre una descarga del agente sin leerla: devuelve (respuesta, cerrar). Para servir archivos grandes."""
+    c = _client(node, httpx.Timeout(timeout, read=600))
+    try:
+        r = c.send(c.build_request("GET", path, headers=headers or {}), stream=True)
+    except httpx.HTTPError as e:
+        c.close()
+        raise AgentError(f"nodo {node.name} no responde: {e}", transient=True) from e
+
+    def close():
+        r.close()
+        c.close()
+    if r.status_code >= 400:
+        r.read()
+        close()
+        cls = AgentNotFound if r.status_code == 404 else AgentError
+        raise cls(f"nodo {node.name}: {r.status_code}", status=r.status_code)
+    return r, close

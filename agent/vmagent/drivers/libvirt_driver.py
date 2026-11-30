@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from xml.sax.saxutils import escape, quoteattr
 
 import libvirt  # python3-libvirt
@@ -768,10 +769,35 @@ class LibvirtDriver:
             raise DriverError("backup en caliente no generó el archivo")
         qemu_img("check", target)
 
+    @contextmanager
+    def backup_source(self, uuid: str):
+        """Imagen coherente del disco para un backup incremental: el disco tal cual si la VM está apagada,
+        o una copia en caliente (backup de libvirt) si está encendida. Devuelve (ruta, formato)."""
+        disk, _ = self._paths(uuid)
+        tmp = os.path.join(config.BACKUP_DIR, uuid, ".live.qcow2")
+        os.makedirs(os.path.dirname(tmp), mode=0o700, exist_ok=True)
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            live = bool(dom.isActive())
+            if live:
+                self._live_backup(dom, tmp)
+        finally:
+            conn.close()
+        try:
+            yield (tmp if live else disk), "qcow2"
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
     def backup_restore(self, uuid: str, backup_id: int, disk_gb: int, src: str | None = None):
         src = src or backup_path(uuid, backup_id)
         if not os.path.isfile(src):
             raise DriverError("el archivo de backup no existe en el nodo")
+        self.restore_disk(uuid, src, "qcow2", disk_gb)
+
+    def restore_disk(self, uuid: str, src: str, fmt: str, disk_gb: int):
+        """Sustituye el disco de la VM por la imagen src (formato explícito: nunca se adivina)."""
         disk, _ = self._paths(uuid)
         part = disk + ".restore"
         conn = self._conn()
@@ -783,7 +809,7 @@ class LibvirtDriver:
             for snap in dom.listAllSnapshots():
                 snap.delete(libvirt.VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY)
             try:
-                qemu_img("convert", "-O", "qcow2", src, part)
+                qemu_img("convert", "-f", fmt, "-O", "qcow2", src, part)
                 if virtual_size(part) < disk_gb * 1024**3:
                     qemu_img("resize", part, f"{disk_gb}G")
                 os.replace(part, disk)
@@ -796,6 +822,10 @@ class LibvirtDriver:
             raise DriverError(str(e))
         finally:
             conn.close()
+
+    def export_image(self, src: str, fmt: str, dest: str):
+        """Imagen descargable para el cliente: qcow2 comprimido."""
+        qemu_img("convert", "-c", "-f", fmt, "-O", "qcow2", src, dest)
 
     def backup_delete(self, uuid: str, backup_id: int):
         p = backup_path(uuid, backup_id)

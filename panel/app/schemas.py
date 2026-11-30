@@ -1,6 +1,6 @@
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 HOSTNAME = r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$"
 
@@ -151,6 +151,12 @@ class StorageIn(BaseModel):
 
 
 class SettingsIn(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _empty_as_default(cls, v):
+        """El formulario envía los campos vacíos como null: equivalen a vacío (o al valor por defecto)."""
+        return {k: x for k, x in v.items() if x is not None} if isinstance(v, dict) else v
+
     smtp_host: str = ""
     smtp_port: int = Field(default=587, ge=1, le=65535)
     smtp_security: str = Field(default="starttls", pattern=r"^(starttls|ssl|none)$")
@@ -167,6 +173,8 @@ class SettingsIn(BaseModel):
     rescue_template: str = Field(default="", pattern=r"^[0-9]*$")
     rescue_template_alt: str = Field(default="", pattern=r"^[0-9]*$")
     audit_days: str = Field(default="365", pattern=r"^[0-9]{1,5}$")
+    backup_format: str = Field(default="incremental", pattern=r"^(incremental|full)$")
+    backup_download: bool = True
 
 
 class TestEmail(BaseModel):

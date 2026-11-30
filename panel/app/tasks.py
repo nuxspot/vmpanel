@@ -520,11 +520,15 @@ def h_backup_create(ctx: Ctx):
     vm, b = ctx.vm, ctx.db.get(Backup, ctx.params["id"])
     b.status = "running"
     ctx.db.commit()
-    body = {}
+    if "mode" not in ctx.state:  # se decide una vez: si se reanuda, el mismo formato
+        ctx.save(mode=notify.get_settings(ctx.db)["backup_format"])
+    body = {"mode": ctx.state["mode"]}
     if b.storage:
-        body = {"storage": storage_spec(b.storage), "keep_local": b.storage.keep_local}
+        body.update(storage=storage_spec(b.storage), keep_local=b.storage.keep_local)
     res = ctx.job("backup", vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}", body)
     b.status, b.size_bytes, b.finished_at = "ready", res.get("size_bytes", 0), utcnow()
+    b.format, b.new_bytes = res.get("format", "full"), res.get("new_bytes", b.size_bytes)
+    b.disk_bytes = res.get("disk_bytes", 0)
     b.remote_key, b.local = res.get("remote_key") or "", res.get("local", True)
     if res.get("upload_error"):
         b.message = f"guardado solo en el nodo: la subida a «{b.storage.name}» falló ({res['upload_error']})"
@@ -541,6 +545,19 @@ def h_backup_restore(ctx: Ctx):
     ctx.job("restore", vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/restore", body)
     b.status, vm.status = "ready", "running"
     vm.snapshots.clear()  # los snapshots internos se pierden al sustituir el disco
+    ctx.db.commit()
+
+
+@handler("backup_export", on_fail=_mark_failed(Backup, {"export_state": "failed"}))
+def h_backup_export(ctx: Ctx):
+    """Prepara en el nodo el archivo que el cliente descargará (qcow2 comprimido)."""
+    vm, b = ctx.vm, ctx.db.get(Backup, ctx.params["id"])
+    if b is None:
+        return
+    res = ctx.job("export", vm.node, "POST", f"/vms/{vm.uuid}/backups/{b.id}/export",
+                  {"disk_gb": vm.disk_gb, **delete_payload(b)})
+    b.export_state, b.export_size = "ready", res.get("size_bytes", 0)
+    b.export_until = datetime.fromtimestamp(res["expires"], timezone.utc) if res.get("expires") else None
     ctx.db.commit()
 
 

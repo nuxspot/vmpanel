@@ -1,11 +1,13 @@
 """API del agente de nodo. Solo debe ser accesible por el panel (firewall + TLS + token)."""
 import asyncio
 import hmac
+import logging
 import os
 import re
 import threading
 import time
 import uuid as uuidlib
+from contextlib import contextmanager
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
@@ -13,7 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from . import config
+from . import chunkstore, config
 from .drivers import get_driver
 from . import remote
 from .drivers.base import BusyError, DriverError, VMSpec, backup_path, migration_path, vm_lock
@@ -23,6 +25,7 @@ from .traffic import TrafficCounter
 app = FastAPI(title="VMPanel Agent", docs_url=None, redoc_url=None)
 driver = get_driver()
 traffic = TrafficCounter(driver)
+log = logging.getLogger("vmagent")
 
 
 @app.on_event("startup")
@@ -30,6 +33,15 @@ def _start_traffic():
     traffic.start(config.TRAFFIC_INTERVAL)
     if hasattr(driver, "start_routing"):
         driver.start_routing()
+
+    def exports_loop():  # descargas de backups caducadas
+        while True:
+            try:
+                cleanup_exports()
+            except Exception:  # noqa: BLE001
+                log.exception("limpieza de descargas")
+            time.sleep(3600)
+    threading.Thread(target=exports_loop, daemon=True, name="exports").start()
 
 
 def flush_traffic(uuid):
@@ -186,7 +198,7 @@ async def export_revoke(ticket: str):
 
 
 class ImportFile(BaseModel):
-    name: str = Field(pattern=r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.qcow2)$")
+    name: str = Field(pattern=r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.(qcow2|manifest)|chunk-[0-9a-f]{64})$")
     size: int = Field(ge=0)
 
 
@@ -349,6 +361,7 @@ class RestoreIn(BaseModel):
 class BackupIn(BaseModel):
     storage: Optional[StorageSpec] = None   # destino remoto (None = solo local)
     keep_local: bool = True
+    mode: str = Field(default="full", pattern=r"^(full|incremental)$")
 
 
 class BackupDeleteIn(BaseModel):
@@ -388,13 +401,45 @@ async def snapshot_delete(uuid: str, name: str):
     return {"ok": True}
 
 
+def _incremental_backup(uuid: str, backup_id: int, body: BackupIn) -> dict:
+    local = chunkstore.LocalStore(uuid)
+    if body.storage and not body.keep_local:
+        # directamente al remoto: solo se suben los bloques que no tiene
+        with chunkstore.RemoteStore(body.storage, uuid) as rs, driver.backup_source(uuid) as (src, fmt):
+            m = chunkstore.create(uuid, backup_id, src, fmt, rs)
+            key = rs.manifest_key(backup_id)
+        return {"format": "incremental", "size_bytes": m["stored_bytes"], "new_bytes": m["new_bytes"],
+                "disk_bytes": m["size"], "local": False, "remote_key": key}
+    try:
+        with driver.backup_source(uuid) as (src, fmt):
+            m = chunkstore.create(uuid, backup_id, src, fmt, local)
+    except Exception:
+        try:
+            local.gc()  # bloques sueltos de un backup a medias
+        except Exception:  # noqa: BLE001
+            log.exception("limpieza de bloques tras un backup fallido")
+        raise
+    res = {"format": "incremental", "size_bytes": m["stored_bytes"], "new_bytes": m["new_bytes"],
+           "disk_bytes": m["size"], "local": True, "remote_key": None}
+    if body.storage:
+        try:
+            with chunkstore.RemoteStore(body.storage, uuid) as rs:
+                res["uploaded_bytes"] = chunkstore.sync(local, rs, backup_id, m)
+                res["remote_key"] = rs.manifest_key(backup_id)
+        except Exception as e:  # noqa: BLE001 - el backup local sigue siendo válido
+            res["upload_error"] = str(e)
+    return res
+
+
 @app.post("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
 async def backup_create(uuid: str, backup_id: int, body: Optional[BackupIn] = None):
     body = body or BackupIn()
 
     def create():
+        if body.mode == "incremental":
+            return _incremental_backup(uuid, backup_id, body)
         res = driver.backup_create(uuid, backup_id)
-        res.update(local=True, remote_key=None)
+        res.update(format="full", local=True, remote_key=None)
         if body.storage:
             key = remote.remote_key(body.storage, uuid, backup_id)
             try:
@@ -410,10 +455,47 @@ async def backup_create(uuid: str, backup_id: int, body: Optional[BackupIn] = No
     return {"job_id": start_job(valid_uuid(uuid), create)}
 
 
+@contextmanager
+def _chunked_source(uuid: str, backup_id: int, body: RestoreIn):
+    """Manifiesto de un backup incremental y una función para leer sus bloques (del nodo o del remoto).
+    Devuelve None si el backup no es incremental."""
+    local = chunkstore.LocalStore(uuid)
+    key = body.remote_key or ""
+    if not local.has_manifest(backup_id) and not key.endswith(".manifest"):
+        yield None
+        return
+    rs = chunkstore.RemoteStore(body.storage, uuid) if (body.storage and key.endswith(".manifest")) else None
+    try:
+        m = local.get_manifest(backup_id) if local.has_manifest(backup_id) else rs.get_manifest_key(key)
+        if m.get("uuid") != uuid:
+            raise DriverError("el backup no corresponde a esta VM")
+        yield m, chunkstore.chunk_getter(local, rs)
+    finally:
+        if rs:
+            rs.close()
+
+
+def _tmp_raw(uuid: str, what: str) -> str:
+    d = os.path.join(config.BACKUP_DIR, uuid)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, f".{what}.raw")
+
+
 @app.post("/vms/{uuid}/backups/{backup_id}/restore", dependencies=[Depends(auth)])
 async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
     def restore():
         flush_traffic(uuid)
+        with _chunked_source(uuid, backup_id, body) as chunked:
+            if chunked:
+                m, get = chunked
+                tmp = _tmp_raw(uuid, f"restore-{int(backup_id)}")
+                try:
+                    chunkstore.rebuild(m, get, tmp)
+                    return driver.restore_disk(uuid, tmp, "raw", body.disk_gb)
+                finally:
+                    for p in (tmp, tmp + ".part"):
+                        if os.path.exists(p):
+                            os.remove(p)
         local = backup_path(uuid, backup_id)
         if os.path.isfile(local) or not (body.storage and body.remote_key):
             return driver.backup_restore(uuid, backup_id, body.disk_gb)
@@ -429,20 +511,117 @@ async def backup_restore(uuid: str, backup_id: int, body: RestoreIn):
     return {"job_id": start_job(valid_uuid(uuid), restore)}
 
 
+def _delete_local(uuid: str, backup_id: int) -> int:
+    driver.backup_delete(uuid, backup_id)
+    for p in (export_path(uuid, backup_id), export_path(uuid, backup_id) + ".part"):
+        if os.path.exists(p):
+            os.remove(p)
+    local = chunkstore.LocalStore(uuid)
+    if local.has_manifest(backup_id):
+        local.delete_manifest(backup_id)
+        return local.gc()
+    return 0
+
+
 @app.delete("/vms/{uuid}/backups/{backup_id}", dependencies=[Depends(auth)])
 async def backup_delete(uuid: str, backup_id: int):
-    await run_in_threadpool(_locked, valid_uuid(uuid), driver.backup_delete, uuid, backup_id)
+    await run_in_threadpool(_locked, valid_uuid(uuid), _delete_local, uuid, backup_id)
     return {"ok": True}
 
 
 @app.post("/vms/{uuid}/backups/{backup_id}/delete", dependencies=[Depends(auth)])
 async def backup_delete_all(uuid: str, backup_id: int, body: BackupDeleteIn):
-    """Borra la copia local y, si se indica, la remota."""
+    """Borra la copia local y, si se indica, la remota (en los incrementales, también los bloques que
+    ya no usa ningún otro backup)."""
     valid_uuid(uuid)
-    await run_in_threadpool(_locked, uuid, driver.backup_delete, uuid, backup_id)
-    if body.storage and body.remote_key:
-        await run_in_threadpool(_run, remote.delete, body.storage, body.remote_key)
-    return {"ok": True}
+
+    def delete():
+        freed = _delete_local(uuid, backup_id)
+        if body.storage and body.remote_key:
+            if body.remote_key.endswith(".manifest"):
+                with chunkstore.RemoteStore(body.storage, uuid) as rs:
+                    rs.delete_key(body.remote_key)
+                    freed += rs.gc()
+            else:
+                remote.delete(body.storage, body.remote_key)
+        return {"ok": True, "freed_bytes": freed}
+    return await run_in_threadpool(_locked, uuid, delete)
+
+
+# ---- descarga de backups por el cliente ----
+# El nodo prepara un qcow2 comprimido (o usa el propio archivo si el backup ya es uno) y el panel lo
+# sirve al cliente haciendo de proxy. Las copias preparadas se borran solas a las EXPORT_KEEP horas.
+EXPORT_KEEP = float(os.environ.get("VMAGENT_EXPORT_KEEP_HOURS", "24")) * 3600
+
+
+def export_path(uuid: str, backup_id: int) -> str:
+    return os.path.join(config.BACKUP_DIR, uuid, f"export-{int(backup_id)}.qcow2")
+
+
+def cleanup_exports():
+    if not os.path.isdir(config.BACKUP_DIR):
+        return
+    limit = time.time() - EXPORT_KEEP
+    for d in os.listdir(config.BACKUP_DIR):
+        full = os.path.join(config.BACKUP_DIR, d)
+        if not os.path.isdir(full):
+            continue
+        for f in os.listdir(full):
+            if f.startswith("export-") and os.path.getmtime(os.path.join(full, f)) < limit:
+                try:
+                    os.remove(os.path.join(full, f))
+                except OSError:
+                    pass
+
+
+def _download_file(uuid: str, backup_id: int) -> str | None:
+    p = export_path(uuid, backup_id)
+    if os.path.isfile(p) and os.path.getmtime(p) > time.time() - EXPORT_KEEP:
+        return p
+    p = backup_path(uuid, backup_id)
+    return p if os.path.isfile(p) else None
+
+
+@app.post("/vms/{uuid}/backups/{backup_id}/export", dependencies=[Depends(auth)])
+async def backup_export(uuid: str, backup_id: int, body: RestoreIn):
+    valid_uuid(uuid)
+
+    def job():
+        cleanup_exports()
+        dest = export_path(uuid, backup_id)
+        if os.path.isfile(dest):
+            os.utime(dest)  # se vuelve a pedir: otro plazo completo
+        else:
+            with _chunked_source(uuid, backup_id, body) as chunked:
+                if chunked:
+                    m, get = chunked
+                    tmp = _tmp_raw(uuid, f"export-{int(backup_id)}")
+                    try:
+                        chunkstore.rebuild(m, get, tmp)
+                        driver.export_image(tmp, "raw", dest + ".part")
+                        os.replace(dest + ".part", dest)
+                    finally:
+                        for p in (tmp, tmp + ".part", dest + ".part"):
+                            if os.path.exists(p):
+                                os.remove(p)
+                elif not os.path.isfile(backup_path(uuid, backup_id)):
+                    if not (body.storage and body.remote_key):
+                        raise DriverError("el backup no está en el nodo")
+                    remote.download(body.storage, body.remote_key, dest)  # solo en remoto: traerlo
+        path = _download_file(uuid, backup_id)
+        if not path:
+            raise DriverError("no se pudo preparar la descarga")
+        return {"size_bytes": os.path.getsize(path),
+                "expires": int(os.path.getmtime(path) + EXPORT_KEEP) if path == dest else None}
+    return {"job_id": start_job(uuid, job)}
+
+
+@app.get("/vms/{uuid}/backups/{backup_id}/file", dependencies=[Depends(auth)])
+async def backup_file(uuid: str, backup_id: int):
+    path = _download_file(valid_uuid(uuid), backup_id)
+    if not path:
+        raise HTTPException(404, "la descarga no está preparada (o ha caducado)")
+    return FileResponse(path, media_type="application/octet-stream", filename=f"backup-{int(backup_id)}.qcow2")
 
 
 @app.post("/storage/test", dependencies=[Depends(auth)])

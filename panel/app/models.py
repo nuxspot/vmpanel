@@ -201,6 +201,14 @@ class Backup(Base):
     storage_id: Mapped[Optional[int]] = mapped_column(ForeignKey("backup_storages.id"), nullable=True)
     remote_key: Mapped[str] = mapped_column(String(500), default="")  # "" = no está en remoto
     local: Mapped[bool] = mapped_column(default=True)                 # hay copia en el nodo
+    # full: un qcow2 comprimido | incremental: manifiesto + bloques compartidos con los demás backups de la VM
+    format: Mapped[str] = mapped_column(String(12), default="full")
+    new_bytes: Mapped[int] = mapped_column(BigInteger, default=0)     # lo que añadió este backup (incremental)
+    disk_bytes: Mapped[int] = mapped_column(BigInteger, default=0)    # tamaño del disco copiado
+    # descarga por el cliente: "" | preparing | ready | failed
+    export_state: Mapped[str] = mapped_column(String(12), default="")
+    export_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    export_until: Mapped[Optional[datetime]] = mapped_column(nullable=True)
     message: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(default=now)
     finished_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)

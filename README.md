@@ -41,7 +41,7 @@ en el navegador.
 - Estadísticas de CPU, RAM, disco y red.
 - Reinstalación del SO con nueva contraseña root y clave SSH opcional.
 - **Snapshots**: puntos de restauración rápidos para volver atrás en segundos.
-- **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
+- **Backups**: incrementales con deduplicación por bloques (o completos), creados a mano o automáticamente, restauración con un clic y descarga por el cliente.
 - **Tráfico**: consumo del mes con gráfico diario, historial de 6 meses y avisos al 80 % y al 100 %.
 - **Cambio de la contraseña de root sin reinstalar** (con el agente de QEMU).
 - **ISOs**: montar una ISO y arrancar desde ella para instalar un sistema propio por la consola VNC.
@@ -133,7 +133,7 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 
 | | Snapshots | Backups |
 |---|---|---|
-| Qué son | Instantáneas internas qcow2 (libvirt) dentro del disco de la VM | Copia completa y comprimida del disco en `/var/lib/vmpanel/backups/<uuid>/` del nodo |
+| Qué son | Instantáneas internas qcow2 (libvirt) dentro del disco de la VM | Copia del disco en `/var/lib/vmpanel/backups/<uuid>/` del nodo: incremental (por defecto) o completa |
 | Con la VM encendida | Guardan también la RAM (la VM se pausa unos segundos) | En caliente con `backupBegin` de libvirt, sin parar la VM |
 | Velocidad | Segundos | Minutos (depende del tamaño del disco) |
 | Protegen de un fallo del disco o del nodo | ❌ | ✅ si el directorio de backups está en otro disco o en un NFS |
@@ -151,6 +151,34 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
   acciones (encender, apagar, reinstalar, etc.).
 - El panel ejecuta los backups automáticos en su propio proceso. Ejecútalo con **un solo worker** de uvicorn
   (así lo deja `install-panel.sh`); con varios workers la ronda se lanzaría varias veces.
+
+### Backups incrementales
+
+Por defecto (**Admin → Ajustes → Backups → Formato**) los backups son incrementales con deduplicación:
+
+- El disco se trocea en bloques de 4 MiB. Cada bloque se guarda **comprimido y una sola vez** (su nombre es su
+  SHA-256); un backup es solo la lista de bloques (`<id>.manifest`). Los huecos y los bloques a cero no ocupan.
+- El primer backup de una VM guarda todo el disco; los siguientes **solo guardan y suben los bloques que han
+  cambiado** (en la lista de backups se ve como «+120 MB nuevos»). Si el destino es remoto, solo viajan esos bloques.
+- **Cada backup se restaura por sí solo** y se puede borrar cualquiera, en cualquier orden: al borrar, se eliminan
+  los bloques que ya no usa ningún otro backup de esa VM (en el nodo y en el remoto).
+- Al restaurar se comprueba el SHA-256 de cada bloque: un bloque dañado hace fallar la restauración en vez de
+  devolver un disco corrupto. Si un bloque no está en el nodo, se lee del destino remoto.
+- El nodo sigue leyendo el disco entero en cada backup (calcula el SHA-256 de cada bloque, que es rápido),
+  pero solo comprime y escribe lo nuevo. Al restaurar o preparar una descarga necesita espacio temporal libre
+  para los datos del disco (sin contar los huecos).
+- Los backups completos anteriores siguen funcionando igual. Con el formato **Completo** cada backup es un
+  qcow2 comprimido independiente (más espacio, pero un solo archivo).
+
+### Descarga de backups por el cliente
+
+En cada backup listo hay un botón **Descargar**. El nodo prepara un **qcow2 comprimido** del disco (en los
+incrementales lo reconstruye; en los completos usa el propio archivo) y aparece el botón **⬇** con el tamaño.
+La descarga pasa por el panel (los nodos no tienen que ser accesibles para los clientes), se puede reanudar si se
+corta y queda en el registro de auditoría. El archivo preparado se borra del nodo a las 24 horas
+(`VMAGENT_EXPORT_KEEP_HOURS`). Se desactiva para los clientes en **Admin → Ajustes → Backups**.
+
+El qcow2 se puede arrancar con cualquier KVM/Proxmox, o convertir: `qemu-img convert -O raw backup.qcow2 disco.img`.
 
 ## Backups remotos
 
@@ -460,6 +488,8 @@ La documentación de la API está en `/api/docs`.
 | `VMPANEL_TASK_RETRY_DELAYS` | `30,60,120,300` | Segundos de espera entre reintentos de una tarea cuando el nodo no responde (uno por reintento) |
 | `VMPANEL_TRAFFIC_COUNT` | `both` | Qué cuenta para el límite: `both` (entrada + salida) u `out` (solo salida) |
 | `VMAGENT_MOCK_SLOW` | `2` | Solo en modo simulado: segundos que tardan crear, backup y restaurar |
+| `VMAGENT_EXPORT_KEEP_HOURS` | `24` | Horas que se conserva en el nodo un backup preparado para descargar |
+| `VMAGENT_CHUNK_KB` | `4096` | Tamaño de bloque de los backups incrementales (no lo cambies con backups existentes: dejarían de compartir bloques) |
 | `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
@@ -478,7 +508,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Snapshots y backups (manuales y automáticos con rotación).
 - [x] Backups remotos (S3 / SFTP).
 - [x] Avisos por email.
-- [ ] Backups incrementales y descarga de backups por el cliente.
+- [x] Backups incrementales (deduplicados por bloques) y descarga de backups por el cliente.
 - [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).

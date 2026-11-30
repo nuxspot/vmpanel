@@ -36,6 +36,7 @@ ACTIONS = {
     ("DELETE", "/api/vms/{vm_id}/snapshots/{snap_id}"): "vm.snapshot_borrar",
     ("POST", "/api/vms/{vm_id}/backups"): "vm.backup_crear",
     ("POST", "/api/vms/{vm_id}/backups/{backup_id}/restore"): "vm.backup_restaurar",
+    ("POST", "/api/vms/{vm_id}/backups/{backup_id}/download"): "vm.backup_preparar_descarga",
     ("DELETE", "/api/vms/{vm_id}/backups/{backup_id}"): "vm.backup_borrar",
     ("POST", "/api/admin/vms/{vm_id}/suspend"): "vm.suspender",
     ("POST", "/api/admin/vms/{vm_id}/unsuspend"): "vm.reactivar",

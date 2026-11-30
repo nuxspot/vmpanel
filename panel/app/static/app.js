@@ -538,16 +538,37 @@ async function viewVM(id) {
     const r = await api("GET", `/vms/${id}/backups`);
     const el = $("#backups"); if (!el) return [];
     $("#backup-count").textContent = `${r.items.filter((b) => b.kind === "manual" && b.status !== "failed").length} / ${r.max} manuales`;
+    const how = r.incremental ? "Copias incrementales del disco: cada backup solo guarda lo que ha cambiado, pero se restaura por sí solo."
+      : "Copias completas del disco.";
     $("#backup-policy").textContent = r.auto_keep
-      ? `Copias completas del disco. Backup automático diario a las ${String(r.auto_hour).padStart(2, "0")}:00; se conservan los últimos ${r.auto_keep}.`
-      : "Copias completas del disco, guardadas fuera de la VM. Tu plan no incluye backups automáticos.";
+      ? `${how} Backup automático diario a las ${String(r.auto_hour).padStart(2, "0")}:00; se conservan los últimos ${r.auto_keep}.`
+      : `${how} Se guardan fuera de la VM. Tu plan no incluye backups automáticos.`;
+    dlBusy = r.items.some((b) => b.download.state === "preparing");
+    const dlBtn = (b) => {
+      if (!r.can_download) return "";
+      const d = b.download;
+      if (d.state === "ready") return `<a class="btn sm" href="/api/vms/${id}/backups/${b.id}/download" download
+        title="qcow2 · ${d.until ? "disponible hasta " + esc(fmtDate(d.until)) : ""}">⬇ ${fmtBytes(d.size_bytes)}</a> `;
+      if (d.state === "preparing") return `<button class="btn sm" disabled>Preparando descarga…</button> `;
+      return `<button class="btn sm" data-dl="${b.id}" ${d.state === "failed" ? 'title="El último intento falló: vuelve a intentarlo"' : ""}>Descargar</button> `;
+    };
+    const sizeTxt = (b) => !b.size_bytes ? "" : " · " + fmtBytes(b.size_bytes)
+      + (b.format === "incremental" && b.new_bytes < b.size_bytes ? ` (+${fmtBytes(b.new_bytes)} nuevos)` : "");
     el.innerHTML = r.items.length ? `<table><tbody>${r.items.map((b) => `<tr>
-      <td><b>${fmtDate(b.created_at)}</b><div class="muted" style="font-size:12px">${badge(b.kind)} ${esc(b.os)}${b.size_bytes ? " · " + fmtBytes(b.size_bytes) : ""}${b.location ? " · 📍 " + esc(b.location) : ""}</div>
+      <td><b>${fmtDate(b.created_at)}</b><div class="muted" style="font-size:12px">${badge(b.kind)} ${b.format === "incremental" ? badge("incremental", "", "incremental") + " " : ""}${esc(b.os)}${sizeTxt(b)}${b.location ? " · 📍 " + esc(b.location) : ""}</div>
       ${b.status === "ready" && b.message ? `<div style="font-size:12px;color:var(--warn)">${esc(b.message)}</div>` : ""}
       ${b.status === "failed" && b.message ? `<div style="font-size:12px;color:var(--err)">${esc(b.message)}</div>` : ""}</td>
       <td>${badge(b.status)}</td><td style="text-align:right;white-space:nowrap">${rowBtns(b,
-        `<button class="btn sm" data-restore="${b.id}">Restaurar</button> <button class="btn sm danger" data-del="${b.id}">Borrar</button>`)}</td></tr>`).join("")}</tbody></table>`
+        `${dlBtn(b)}<button class="btn sm" data-restore="${b.id}">Restaurar</button> <button class="btn sm danger" data-del="${b.id}">Borrar</button>`)}</td></tr>`).join("")}</tbody></table>`
       : "Sin backups.";
+    el.querySelectorAll("[data-dl]").forEach((x) => (x.onclick = async () => {
+      x.disabled = true;
+      try {
+        await api("POST", `/vms/${id}/backups/${x.dataset.dl}/download`);
+        toast("Preparando la descarga. Cuando esté lista aparecerá el botón ⬇.");
+        refreshLists();
+      } catch (e) { toast(e.message, true); x.disabled = false; }
+    }));
     el.querySelectorAll("[data-restore]").forEach((b) => (b.onclick = () => confirmBox(
       "Se apagará la VM y su disco se sustituirá por el del backup. Se perderán los datos actuales y los snapshots.", async () => {
         await api("POST", `/vms/${id}/backups/${b.dataset.restore}/restore`); vm = await api("GET", `/vms/${id}`); render();
@@ -619,7 +640,7 @@ async function viewVM(id) {
     }
   }
 
-  let listsBusy = false;
+  let listsBusy = false, dlBusy = false;
   async function refreshLists() {
     try {
       const [s, b] = await Promise.all([loadSnapshots(), loadBackups()]);
@@ -663,7 +684,7 @@ async function viewVM(id) {
       if (!busy()) render(); else loadTasks();
     } else {
       loadStats();
-      if (listsBusy) refreshLists();
+      if (listsBusy || dlBusy) refreshLists();
       if (++tick % 12 === 0) loadTraffic();  // cada minuto
     }
   }, 5000));
@@ -907,14 +928,16 @@ async function viewIPs(openPool) {
 
 async function viewBackups() {
   const r = await api("GET", "/admin/backups");
-  const total = r.items.filter((b) => b.status === "ready").reduce((a, b) => a + b.size_bytes, 0);
+  // en los incrementales, lo que ocupa de verdad cada uno es lo que añadió (el resto lo comparte)
+  const total = r.items.filter((b) => b.status === "ready").reduce((a, b) => a + (b.format === "incremental" ? b.new_bytes : b.size_bytes), 0);
   shell("/admin/backups", `<div class="row between"><h1>Backups</h1><button class="btn" id="run">Ejecutar backups automáticos ahora</button></div>
     <div class="grid"><div class="stat"><div class="k">Backups disponibles</div><div class="v">${r.items.filter((b) => b.status === "ready").length}</div></div>
     <div class="stat"><div class="k">Espacio ocupado</div><div class="v">${fmtBytes(total)}</div></div>
     <div class="stat"><div class="k">Ronda automática diaria</div><div class="v">${String(r.auto_hour).padStart(2, "0")}:00</div></div></div>
     <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Servidor</th><th>Nodo</th><th>Tipo</th><th>Tamaño</th><th>Ubicación</th><th>Estado</th></tr></thead><tbody>
     ${r.items.map((b) => `<tr><td>${fmtDate(b.created_at)}</td><td><a href="#/vm/${b.vm_id}">${esc(b.hostname)}</a></td><td>${esc(b.node)}</td>
-      <td>${badge(b.kind)}</td><td>${b.size_bytes ? fmtBytes(b.size_bytes) : "—"}</td><td>${esc(b.location || "—")}
+      <td>${badge(b.kind)}${b.format === "incremental" ? " " + badge("incremental", "", "incremental") : ""}</td>
+      <td>${b.size_bytes ? fmtBytes(b.size_bytes) : "—"}${b.format === "incremental" && b.size_bytes ? `<div class="muted" style="font-size:12px">+${fmtBytes(b.new_bytes)} nuevos</div>` : ""}</td><td>${esc(b.location || "—")}
         ${b.status === "ready" && b.message ? `<div style="font-size:12px;color:var(--warn)">${esc(b.message)}</div>` : ""}</td>
       <td>${badge(b.status)}${b.status === "failed" ? `<div class="muted" style="font-size:12px">${esc(b.message)}</div>` : ""}</td></tr>`).join("")}
     </tbody></table></div>` : `<div class="empty">Sin backups.</div>`}</div>
@@ -1122,6 +1145,10 @@ async function viewSettings() {
         (dos discos de la misma imagen comparten el UUID del sistema de archivos y el rescate podría arrancar el disco del cliente).</p>
       <div class="form-grid">${field({ name: "rescue_template", label: "Plantilla de rescate", options: tplOpts }, s.rescue_template)}
         ${field({ name: "rescue_template_alt", label: "Alternativa (otra distribución)", options: tplOpts }, s.rescue_template_alt)}</div>
+      <h2 style="margin-top:20px">Backups</h2>
+      <div class="form-grid">${field({ name: "backup_format", label: "Formato de los backups nuevos", options: [
+        { value: "incremental", label: "Incremental (solo los cambios; recomendado)" }, { value: "full", label: "Completo (un qcow2 comprimido por backup)" }] }, s.backup_format)}</div>
+      ${field({ name: "backup_download", label: "Los clientes pueden descargar sus backups", type: "checkbox" }, bool(s.backup_download))}
       <h2 style="margin-top:20px">Registro de auditoría</h2>
       <div class="form-grid">${field({ name: "audit_days", label: "Días que se conserva (0 = siempre)" }, s.audit_days)}</div>
       <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>

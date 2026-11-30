@@ -67,7 +67,7 @@ def check_snap_name(name: str) -> str:
     return name
 
 
-MIGRATION_NAME = re.compile(r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.qcow2)$")
+MIGRATION_NAME = re.compile(r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.(qcow2|manifest)|chunk-[0-9a-f]{64})$")
 
 
 def migration_path(uuid: str, name: str) -> str:
@@ -78,6 +78,10 @@ def migration_path(uuid: str, name: str) -> str:
         return os.path.join(config.STORAGE_DIR, f"{uuid}.qcow2")
     if name == "seed.iso":
         return os.path.join(config.STORAGE_DIR, f"{uuid}-seed.iso")
+    if name.startswith("chunk-"):  # bloque de los backups incrementales
+        return os.path.join(config.BACKUP_DIR, uuid, "chunks", name[6:8], name[6:])
+    if name.endswith(".manifest"):
+        return os.path.join(config.BACKUP_DIR, uuid, f"{int(name[7:-9])}.manifest")
     return backup_path(uuid, int(name[7:-6]))
 
 
@@ -93,6 +97,8 @@ def migration_files(uuid: str) -> dict[str, str]:
         for f in sorted(os.listdir(bdir)):
             if re.match(r"^[0-9]+\.qcow2$", f):
                 out[f"backup-{f[:-6]}.qcow2"] = os.path.join(bdir, f)
+        from ..chunkstore import LocalStore  # backups incrementales: manifiestos y bloques
+        out.update(LocalStore(uuid).files())
     return out
 
 

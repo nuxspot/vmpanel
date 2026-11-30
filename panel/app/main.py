@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 import websockets
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -120,6 +120,10 @@ def snap_out(s: Snapshot):
             "with_memory": s.with_memory, "created_at": iso(s.created_at)}
 
 
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def backup_out(b: Backup, admin=False, internal=None):
     """admin: añade datos de la VM. internal: muestra nombres de destinos y errores técnicos (solo admins)."""
     internal = admin if internal is None else internal
@@ -128,7 +132,13 @@ def backup_out(b: Backup, admin=False, internal=None):
         where.append("nodo")
     if b.remote_key:
         where.append((b.storage.name if b.storage else "remoto") if internal else "copia externa")
+    exp = b.export_state
+    if exp == "ready" and b.export_until and _aware(b.export_until) < datetime.now(timezone.utc):
+        exp = ""  # caducada: hay que volver a prepararla
     d = {"id": b.id, "kind": b.kind, "status": b.status, "size_bytes": b.size_bytes, "os": b.os_name,
+         "format": b.format, "new_bytes": b.new_bytes, "disk_bytes": b.disk_bytes,
+         "download": {"state": exp, "size_bytes": b.export_size if exp == "ready" else 0,
+                      "until": iso(b.export_until) if exp == "ready" else None},
          "location": " + ".join(where),
          "message": b.message if internal else
          ("No se pudo completar. Inténtalo de nuevo o contacta con soporte." if b.status == "failed" else ""),
@@ -550,8 +560,11 @@ def delete_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user)
 @app.get("/api/vms/{vm_id}/backups")
 def list_backups(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
+    s = notify.get_settings(db)
     return {"items": [backup_out(b, internal=user.is_admin) for b in vm.backups], "max": plan_limit(vm, "max_backups"),
-            "auto_keep": plan_limit(vm, "auto_backups_keep"), "auto_hour": config.BACKUP_HOUR}
+            "auto_keep": plan_limit(vm, "auto_backups_keep"), "auto_hour": config.BACKUP_HOUR,
+            "incremental": s["backup_format"] == "incremental",
+            "can_download": user.is_admin or s["backup_download"] == "true"}
 
 
 def queue_backup(db, vm: VM, user: User | None, kind: str) -> tuple[Backup, Task]:
@@ -607,6 +620,68 @@ def delete_backup(vm_id: int, backup_id: int, user: User = Depends(current_user)
     t = tasks.enqueue(db, "backup_delete", vm=vm, user=user, action="backup-delete",
                       params={"id": b.id, "prev_status": prev})
     return {"task_id": t.id}
+
+
+# ---- descarga de backups ----
+def ensure_can_download(db, user: User):
+    if not user.is_admin and notify.get_settings(db)["backup_download"] != "true":
+        raise HTTPException(403, "la descarga de backups no está disponible")
+
+
+@app.post("/api/vms/{vm_id}/backups/{backup_id}/download")
+def prepare_download(vm_id: int, backup_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Prepara en el nodo el archivo descargable (en los incrementales hay que reconstruir el disco)."""
+    vm, b = own_backup(db, vm_id, backup_id, user)
+    ensure_can_download(db, user)
+    if vm.suspended and not user.is_admin:
+        raise HTTPException(403, "VM suspendida, contacta con soporte")
+    if b.status != "ready":
+        raise HTTPException(409, "el backup no está listo")
+    out = backup_out(b)
+    if out["download"]["state"] in ("ready", "preparing"):
+        return out
+    b.export_state = "preparing"
+    db.commit()
+    tasks.enqueue(db, "backup_export", vm=vm, user=user, action="backup-download", params={"id": b.id})
+    return backup_out(b)
+
+
+@app.get("/api/vms/{vm_id}/backups/{backup_id}/download")
+def download_backup(vm_id: int, backup_id: int, request: Request, user: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    """Sirve el archivo haciendo de proxy con el nodo (admite reanudar descargas con Range)."""
+    vm, b = own_backup(db, vm_id, backup_id, user)
+    ensure_can_download(db, user)
+    if vm.suspended and not user.is_admin:
+        raise HTTPException(403, "VM suspendida, contacta con soporte")
+    if b.status != "ready" or backup_out(b)["download"]["state"] != "ready":
+        raise HTTPException(409, "prepara primero la descarga")
+    headers = {k: request.headers[k] for k in ("range", "if-range") if k in request.headers}
+    try:
+        r, close = agent_client.open_stream(vm.node, f"/vms/{vm.uuid}/backups/{b.id}/file", headers)
+    except agent_client.AgentNotFound:
+        b.export_state = ""
+        db.commit()
+        raise HTTPException(410, "la descarga ha caducado: prepárala de nuevo")
+    except agent_client.AgentError as e:
+        raise HTTPException(502, str(e))
+    if "range" not in headers or headers["range"].startswith("bytes=0-"):  # una vez por descarga, no por trozo
+        who, via = audit.actor(request)
+        audit.record("vm.backup_descargar", user=who, via=via, ip=audit.client_ip(request),
+                     target=f"{vm.hostname} · backup #{b.id}", vm_id=vm.id, success=True)
+    name = f"{vm.hostname}-backup-{b.id}-{(b.created_at or datetime.now()).strftime('%Y%m%d')}.qcow2"
+    out = {"Content-Disposition": f'attachment; filename="{re.sub(r"[^A-Za-z0-9._-]", "_", name)}"',
+           "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    for k in ("content-length", "content-range", "accept-ranges", "last-modified", "etag"):
+        if k in r.headers:
+            out[k] = r.headers[k]
+
+    def body():
+        try:
+            yield from r.iter_raw(1024 * 1024)
+        finally:
+            close()
+    return StreamingResponse(body(), status_code=r.status_code, media_type="application/octet-stream", headers=out)
 
 
 # ---- agente de QEMU ----

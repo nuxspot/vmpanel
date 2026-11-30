@@ -8,6 +8,8 @@ import io
 import os
 import posixpath
 import re
+import stat
+import threading
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -37,7 +39,7 @@ class StorageSpec(BaseModel):
     prefix: str = ""                      # carpeta/prefijo dentro del bucket o ruta base en SFTP
 
 
-def _base(spec: StorageSpec) -> str:
+def base_prefix(spec: StorageSpec) -> str:
     """Prefijo normalizado. En SFTP se respeta la ruta absoluta (/srv/backups); en S3 nunca hay '/' inicial."""
     raw = spec.prefix.strip()
     if not SAFE_PART.match(raw) or ".." in raw.split("/"):
@@ -49,7 +51,7 @@ def _base(spec: StorageSpec) -> str:
 
 
 def remote_key(spec: StorageSpec, uuid: str, backup_id: int) -> str:
-    return posixpath.join(_base(spec), uuid, f"{int(backup_id)}.qcow2")
+    return posixpath.join(base_prefix(spec), uuid, f"{int(backup_id)}.qcow2")
 
 
 # ---------------- S3 ----------------
@@ -188,9 +190,113 @@ def delete(spec: StorageSpec, key: str):
         _sftp_op(spec, rm)
 
 
+class Session:
+    """Una conexión reutilizable para muchas operaciones pequeñas (los bloques de los backups incrementales)."""
+
+    def __init__(self, spec: StorageSpec):
+        self.spec = spec
+        self._lock = threading.Lock()
+        self._dirs: set[str] = set()
+        if spec.kind == "s3":
+            self.s3, self.c, self.parallel = _s3(spec), None, 8
+        else:
+            self.s3, self.c, self.parallel = None, _SFTP(spec), 1  # paramiko: una operación cada vez
+
+    def _sftp(self, fn):
+        with self._lock:
+            try:
+                return fn(self.c.sftp)
+            except OSError as e:
+                raise DriverError(f"SFTP: {e}") from e
+
+    def list_keys(self, prefix: str, recursive: bool = True) -> list[tuple[str, int]]:
+        """[(clave, tamaño)] bajo prefix/. Si no existe, lista vacía."""
+        prefix = prefix.rstrip("/") + "/"
+        if self.s3:
+            kw = {"Bucket": self.spec.bucket, "Prefix": prefix}
+            if not recursive:
+                kw["Delimiter"] = "/"
+            out = []
+            for page in _s3_call(lambda: list(self.s3.get_paginator("list_objects_v2").paginate(**kw))):
+                out += [(o["Key"], o["Size"]) for o in page.get("Contents", [])]
+            return out
+
+        def walk(sftp):
+            out, todo = [], [prefix.rstrip("/")]
+            while todo:
+                d = todo.pop()
+                try:
+                    entries = sftp.listdir_attr(d)
+                except FileNotFoundError:
+                    continue
+                for e in entries:
+                    p = posixpath.join(d, e.filename)
+                    if stat.S_ISDIR(e.st_mode or 0):
+                        if recursive:
+                            todo.append(p)
+                    elif not e.filename.endswith(".part"):
+                        out.append((p, e.st_size or 0))
+            return out
+        return self._sftp(walk)
+
+    def put_bytes(self, key: str, data: bytes):
+        if self.s3:
+            _s3_call(self.s3.put_object, Bucket=self.spec.bucket, Key=key, Body=data)
+            return
+
+        def put(sftp):
+            d = posixpath.dirname(key)
+            if d and d not in self._dirs:
+                self.c.makedirs(d)
+                self._dirs.add(d)
+            tmp = key + ".part"
+            with sftp.open(tmp, "wb") as f:
+                f.set_pipelined(True)
+                f.write(data)
+            try:
+                sftp.posix_rename(tmp, key)
+            except OSError:
+                sftp.rename(tmp, key)
+        self._sftp(put)
+
+    def get_bytes(self, key: str) -> bytes:
+        if self.s3:
+            return _s3_call(lambda: self.s3.get_object(Bucket=self.spec.bucket, Key=key)["Body"].read())
+
+        def get(sftp):
+            with sftp.open(key, "rb") as f:
+                f.prefetch()
+                return f.read()
+        return self._sftp(get)
+
+    def delete(self, key: str):
+        self.delete_many([key])
+
+    def delete_many(self, keys: list[str]):
+        if self.s3:
+            for i in range(0, len(keys), 1000):
+                part = [{"Key": k} for k in keys[i:i + 1000]]
+                r = _s3_call(self.s3.delete_objects, Bucket=self.spec.bucket, Delete={"Objects": part, "Quiet": True})
+                if r.get("Errors"):
+                    raise DriverError(f"S3: no se pudieron borrar {len(r['Errors'])} objetos")
+            return
+
+        def rm(sftp):
+            for k in keys:
+                try:
+                    sftp.remove(k)
+                except FileNotFoundError:
+                    pass
+        self._sftp(rm)
+
+    def close(self):
+        if self.c:
+            self.c.close()
+
+
 def test(spec: StorageSpec) -> dict:
     """Sube, comprueba y borra un objeto pequeño."""
-    key = posixpath.join(_base(spec), ".vmpanel-test")
+    key = posixpath.join(base_prefix(spec), ".vmpanel-test")
     data = os.urandom(32)
     if spec.kind == "s3":
         s3 = _s3(spec)

@@ -5,6 +5,7 @@ import random
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 
 from .. import config
 from .base import DriverError, VMSpec, backup_path, check_snap_name, migration_files, migration_path
@@ -165,6 +166,35 @@ class MockDriver:
             v["snapshots"] = {}
             v["state"] = "running"
             self._save(d)
+
+    @contextmanager
+    def backup_source(self, uuid):
+        """El «disco» simulado es un archivo raw: antes de cada backup se «escribe» algo en él."""
+        with _lock:
+            self._vm(self._load(), uuid)
+        time.sleep(float(os.environ.get("VMAGENT_MOCK_SLOW", "2")))
+        disk = migration_path(uuid, "disk.qcow2")
+        size = os.path.getsize(disk)
+        with open(disk, "r+b") as f:  # cambia ~64 KiB en un sitio al azar (sin tocar la cabecera)
+            f.seek(random.randrange(64, max(65, size - 65536)))
+            f.write(os.urandom(65536))
+        yield disk, "raw"
+
+    def restore_disk(self, uuid, src, fmt, disk_gb):
+        with open(src, "rb") as f:
+            if f.read(36) != uuid.encode():
+                raise DriverError("el backup no corresponde a esta VM")
+        time.sleep(float(os.environ.get("VMAGENT_MOCK_SLOW", "2")))
+        shutil.copyfile(src, migration_path(uuid, "disk.qcow2"))
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            v["snapshots"] = {}
+            v["state"] = "running"
+            self._save(d)
+
+    def export_image(self, src, fmt, dest):
+        shutil.copyfile(src, dest)
 
     def backup_delete(self, uuid, backup_id):
         p = backup_path(uuid, backup_id)
