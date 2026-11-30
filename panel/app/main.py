@@ -18,14 +18,14 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, config, notify, tasks, traffic
+from . import agent_client, audit, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, IsoImage, Node, OSTemplate, Plan,
                      Snapshot, Task, TrafficDaily, User)
 from .schemas import (ChangePassword, IPMacIn, IsoIn, MountIso, RescueIn, RootPassword, VMMigrate, VMResize, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from . import totp
-from .models import ApiKey
+from .models import ApiKey, AuditLog
 from .schemas import ApiKeyIn, PasswordConfirm, TwoFactorDisable, TwoFactorEnable
 from .security import (COOKIE, admin_user, current_user, hash_password, login_limiter, make_session,
                        new_api_key, user_from_token, verify_password)
@@ -33,6 +33,7 @@ from .security import (COOKIE, admin_user, current_user, hash_password, login_li
 logging.basicConfig(level=logging.INFO)
 migrate()
 app = FastAPI(title="VMPanel", docs_url="/api/docs", redoc_url=None)
+app.middleware("http")(audit.middleware)
 
 
 def fix_pool_families():
@@ -176,27 +177,40 @@ def check_second_factor(db, user: User, code: str) -> bool:
 def login(body: Login, request: Request, response: Response, db: Session = Depends(get_db)):
     email = body.email.lower().strip()
     keys = (f"ip:{request.client.host if request.client else '-'}", f"user:{email}")
-    login_limiter.check(*keys)
+    ip = request.client.host if request.client else ""
+    try:
+        login_limiter.check(*keys)
+    except HTTPException:
+        audit.record("auth.login", user_email=email, ip=ip, success=False, detail="bloqueado por demasiados intentos")
+        raise
     user = db.scalar(select(User).where(User.email == email))
     if not user or not verify_password(body.password, user.password_hash):
         login_limiter.fail(*keys)
+        audit.record("auth.login", user=user, user_email=email, ip=ip, success=False,
+                     detail="contraseña incorrecta" if user else "usuario inexistente")
         raise HTTPException(401, "credenciales incorrectas")
     if user.totp_secret:
         if not body.code:
             raise HTTPException(401, "2fa_required")  # la contraseña es correcta: falta el segundo paso
         if not check_second_factor(db, user, body.code):
             login_limiter.fail(*keys)
+            audit.record("auth.login", user=user, ip=ip, success=False, detail="código 2FA incorrecto")
             if totp.verify(user.totp_secret, body.code, 0) is not None:  # válido, pero de un intervalo ya usado
                 raise HTTPException(401, "ese código ya se ha usado: espera a que la app muestre el siguiente")
             raise HTTPException(401, "código de verificación incorrecto")
     login_limiter.reset(*keys)
+    audit.record("auth.login", user=user, via="sesión", ip=ip,
+                 detail=("con 2FA" if user.totp_secret else "sin 2FA") + " · " + request.headers.get("user-agent", "")[:120])
     response.set_cookie(COOKIE, make_session(user), httponly=True, samesite="strict",
                         secure=config.COOKIE_SECURE, max_age=config.SESSION_HOURS * 3600)
     return {"ok": True}
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    u = user_from_token(request.cookies.get(COOKIE), db)
+    if u:
+        audit.record("auth.logout", user=u, via="sesión", ip=request.client.host if request.client else "")
     response.delete_cookie(COOKIE)
     return {"ok": True}
 
@@ -858,7 +872,8 @@ async def console(ws: WebSocket, vm_id: int):
                 ctx = agent_client.ssl_context(vm.node) if vm.node.api_url.startswith("https://") else None
             except Exception:
                 return None
-            return agent_client.ws_url(vm.node, f"/vms/{vm.uuid}/vnc"), vm.node.api_token, ctx
+            audit_info = (user, f"VM {vm.hostname} (#{vm.id})", vm.id)
+            return agent_client.ws_url(vm.node, f"/vms/{vm.uuid}/vnc"), vm.node.api_token, ctx, audit_info
         finally:
             db.close()
 
@@ -866,7 +881,9 @@ async def console(ws: WebSocket, vm_id: int):
     if not info:
         await ws.close(code=4401)
         return
-    url, token, ssl_ctx = info
+    url, token, ssl_ctx, (a_user, a_target, a_vm) = info
+    await run_in_threadpool(audit.record, "vm.consola", user=a_user, via="sesión",
+                            ip=ws.client.host if ws.client else "", target=a_target, vm_id=a_vm)
     try:
         upstream = await websockets.connect(url, additional_headers={"Authorization": f"Bearer {token}"},
                                             ssl=ssl_ctx, max_size=None, open_timeout=10)
@@ -1263,7 +1280,7 @@ def admin_sso(user_id: int, vm_id: int | None = None, me: User = Depends(admin_u
 
 
 @app.get("/api/auth/sso", include_in_schema=False)
-def sso_login(token: str, db: Session = Depends(get_db)):
+def sso_login(token: str, request: Request, db: Session = Depends(get_db)):
     from fastapi.responses import RedirectResponse
     t = SSO_TOKENS.pop(token, None)  # de un solo uso
     if not t or t["expires"] < time.time():
@@ -1271,6 +1288,8 @@ def sso_login(token: str, db: Session = Depends(get_db)):
     u = db.get(User, t["user_id"])
     if not u:
         return RedirectResponse("/#/login", status_code=303)
+    audit.record("auth.acceso_directo", user=u, via="acceso directo (WHMCS u otro sistema)",
+                 ip=request.client.host if request.client else "", vm_id=t["vm_id"])
     r = RedirectResponse(f"/#/vm/{t['vm_id']}" if t["vm_id"] else "/#/", status_code=303)
     # strict sirve: la cookie se fija en esta respuesta y las llamadas a la API salen ya desde el propio panel
     r.set_cookie(COOKIE, make_session(u), httponly=True, samesite="strict",
@@ -1289,13 +1308,90 @@ def admin_reset_2fa(user_id: int, request: Request, me: User = Depends(admin_use
     return {"ok": True}
 
 
+# ---- registro de auditoría ----
+def audit_out(e: AuditLog) -> dict:
+    return {"id": e.id, "created_at": iso(e.created_at), "user_id": e.user_id, "user": e.user_email, "via": e.via,
+            "ip": e.ip, "action": e.action, "target": e.target, "vm_id": e.vm_id, "success": e.success,
+            "detail": e.detail}
+
+
+def audit_query(user: str | None, action: str | None, vm_id: int | None, failed: bool, since: str | None,
+                until: str | None, ip: str | None):
+    q = select(AuditLog)
+    if user:
+        q = q.where(AuditLog.user_email.contains(user.lower().strip()))
+    if action:
+        q = q.where(AuditLog.action.contains(action.strip()))
+    if vm_id is not None:
+        q = q.where(AuditLog.vm_id == vm_id)
+    if failed:
+        q = q.where(~AuditLog.success)
+    if ip:
+        q = q.where(AuditLog.ip == ip.strip())
+    for value, op in ((since, "ge"), (until, "lt")):
+        if value:
+            try:
+                d = datetime.fromisoformat(value)
+            except ValueError:
+                raise HTTPException(400, f"fecha inválida: {value}")
+            if op == "lt" and len(value) == 10:
+                d += timedelta(days=1)  # «hasta» un día incluye ese día entero
+            q = q.where(AuditLog.created_at >= d if op == "ge" else AuditLog.created_at < d)
+    return q
+
+
+@app.get("/api/admin/audit", dependencies=admin)
+def admin_audit(user: str | None = None, action: str | None = None, vm_id: int | None = None, failed: bool = False,
+                since: str | None = None, until: str | None = None, ip: str | None = None, page: int = 1,
+                per_page: int = 50, db: Session = Depends(get_db)):
+    q = audit_query(user, action, vm_id, failed, since, until, ip)
+    total = db.scalar(select(func.count()).select_from(q.subquery()))
+    per_page = max(1, min(per_page, 500))
+    rows = db.scalars(q.order_by(AuditLog.id.desc()).offset((max(page, 1) - 1) * per_page).limit(per_page))
+    return {"total": total, "page": page, "per_page": per_page, "items": [audit_out(e) for e in rows]}
+
+
+@app.get("/api/admin/audit.csv", dependencies=admin)
+def admin_audit_csv(user: str | None = None, action: str | None = None, vm_id: int | None = None, failed: bool = False,
+                    since: str | None = None, until: str | None = None, ip: str | None = None,
+                    db: Session = Depends(get_db)):
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "fecha_utc", "usuario", "vía", "ip", "acción", "objetivo", "vm_id", "correcto", "detalle", "hash"])
+    q = audit_query(user, action, vm_id, failed, since, until, ip).order_by(AuditLog.id)
+    for e in db.scalars(q):
+        # celdas que empiezan por = + - @ se neutralizan (inyección de fórmulas al abrir el CSV en una hoja de cálculo)
+        cells = [e.id, iso(e.created_at), e.user_email, e.via, e.ip, e.action, e.target, e.vm_id or "",
+                 "sí" if e.success else "no", e.detail, e.hash]
+        w.writerow(["'" + c if isinstance(c, str) and c[:1] in ("=", "+", "-", "@") else c for c in cells])
+    return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="auditoria-vmpanel.csv"'})
+
+
+@app.get("/api/admin/audit/verify", dependencies=admin)
+def admin_audit_verify():
+    return audit.verify()
+
+
+@app.get("/api/me/activity")
+def my_activity(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Actividad de la cuenta del propio usuario (inicios de sesión, 2FA, claves...)."""
+    q = (select(AuditLog).where((AuditLog.user_id == user.id) | (AuditLog.user_email == user.email))
+         .where(AuditLog.action.startswith("auth.") | AuditLog.action.startswith("2fa.")
+                | AuditLog.action.startswith("apikey.") | AuditLog.action.startswith("cuenta."))
+         .order_by(AuditLog.id.desc()).limit(30))
+    return [{k: v for k, v in audit_out(e).items() if k not in ("user_id",)} for e in db.scalars(q)]
+
+
 @app.get("/api/admin/apikeys", dependencies=admin)
 def admin_apikeys(db: Session = Depends(get_db)):
     return [apikey_out(k, True) for k in db.scalars(select(ApiKey).order_by(ApiKey.id))]
 
 
 @app.post("/api/admin/users", dependencies=admin)
-def create_user(body: UserIn, db: Session = Depends(get_db)):
+def create_user(body: UserIn, request: Request, db: Session = Depends(get_db)):
     if not body.password:
         raise HTTPException(400, "contraseña requerida")
     email = body.email.lower().strip()
@@ -1305,11 +1401,13 @@ def create_user(body: UserIn, db: Session = Depends(get_db)):
              max_vms=body.max_vms)
     db.add(u)
     db.commit()
+    request.state.audit_target = f"usuario {u.email} (#{u.id})"
     return row(u, *USER_F)
 
 
 @app.put("/api/admin/users/{user_id}", dependencies=admin)
-def update_user(user_id: int, body: UserIn, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+def update_user(user_id: int, body: UserIn, request: Request, me: User = Depends(admin_user),
+                db: Session = Depends(get_db)):
     u = get_or_404(db, User, user_id)
     if u.id == me.id and not body.is_admin:
         raise HTTPException(400, "no puedes quitarte el rol de admin")
@@ -1317,6 +1415,7 @@ def update_user(user_id: int, body: UserIn, me: User = Depends(admin_user), db: 
     if body.password:
         u.password_hash = hash_password(body.password)
     db.commit()
+    request.state.audit_target = f"usuario {u.email} (#{u.id})" + (" · contraseña cambiada" if body.password else "")
     return row(u, *USER_F)
 
 
@@ -1388,7 +1487,7 @@ def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None) -> IPA
 
 
 @app.post("/api/admin/vms")
-def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_user), db: Session = Depends(get_db)):
     owner = get_or_404(db, User, body.user_id)
     plan = get_or_404(db, Plan, body.plan_id)
     tpl = get_or_404(db, OSTemplate, body.template_id)
@@ -1419,6 +1518,7 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
             pass  # sin pool IPv6 compatible: la VM se crea solo con IPv4
     db.commit()
     password = body.password or secrets.token_urlsafe(12)
+    request.state.audit_target, request.state.audit_vm_id = f"VM {vm.hostname} (#{vm.id}) de {owner.email}", vm.id
     t = new_task(db, vm, me, "create")
     tasks.start(t.id, vm.id, tasks.do_create(password, body.ssh_key))
     return {"vm": vm_out(db.get(VM, vm.id), True), "task_id": t.id, "password": password}
@@ -1887,6 +1987,25 @@ def auto_backup_loop():
 
 if config.TRAFFIC_INTERVAL > 0:
     traffic.start()
+
+
+def audit_retention_loop():
+    while True:
+        try:
+            db = SessionLocal()
+            try:
+                days = int(notify.get_settings(db).get("audit_days") or 0)
+            finally:
+                db.close()
+            n = audit.purge(days)
+            if n:
+                logging.info("auditoría: %d entradas de más de %d días borradas", n, days)
+        except Exception:  # noqa: BLE001
+            logging.exception("error en la retención de auditoría")
+        time.sleep(6 * 3600)
+
+
+threading.Thread(target=audit_retention_loop, daemon=True, name="audit-retention").start()
 
 notify.start()
 

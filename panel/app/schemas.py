@@ -166,6 +166,7 @@ class SettingsIn(BaseModel):
     notify_node_offline: bool = True
     rescue_template: str = Field(default="", pattern=r"^[0-9]*$")
     rescue_template_alt: str = Field(default="", pattern=r"^[0-9]*$")
+    audit_days: str = Field(default="365", pattern=r"^[0-9]{1,5}$")
 
 
 class TestEmail(BaseModel):

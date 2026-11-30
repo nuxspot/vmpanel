@@ -163,7 +163,7 @@ function shell(active, content) {
   if (ME.is_admin) {
     nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
       ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
-      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/isos", "ISOs")}${link("/admin/storages", "Destinos de backup")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}${link("/admin/settings", "Ajustes")}`;
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/isos", "ISOs")}${link("/admin/storages", "Destinos de backup")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}${link("/admin/audit", "Auditoría")}${link("/admin/settings", "Ajustes")}`;
   }
   app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
     <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
@@ -266,7 +266,17 @@ function viewAccount() {
     <label class="check"><input type="checkbox" id="notify" ${ME.notify_email ? "checked" : ""}> Recibir avisos en ${esc(ME.email)}</label>
     <p class="muted" style="margin-bottom:0">Por ejemplo, cuando un servidor se acerca a su límite de tráfico o un backup falla.</p></div>
     <div class="card" style="max-width:760px"><h2>Verificación en dos pasos</h2><div id="twofa"></div></div>
-    <div class="card" style="max-width:760px"><h2>Claves de API</h2><div id="apikeys" class="muted">Cargando…</div></div>`);
+    <div class="card" style="max-width:760px"><h2>Claves de API</h2><div id="apikeys" class="muted">Cargando…</div></div>
+    <div class="card" style="max-width:760px"><h2>Actividad reciente de tu cuenta</h2>
+      <p class="muted" style="margin-top:0">Inicios de sesión y cambios de seguridad. Si ves algo que no reconoces, cambia la contraseña y activa el 2FA.</p>
+      <div id="activity" class="muted">Cargando…</div></div>`);
+  api("GET", "/me/activity").then((rows) => {
+    const el = $("#activity"); if (!el) return;
+    el.innerHTML = rows.length ? `<div class="table-wrap"><table><tbody>${rows.map((r) => `<tr>
+      <td class="muted" style="font-size:12px;white-space:nowrap">${fmtDate(r.created_at)}</td><td>${esc(AUDIT_LABELS[r.action] || r.action)}</td>
+      <td>${r.success ? "" : badge("failed", "", "fallido")} <span class="muted" style="font-size:12px">${esc(r.detail)}</span></td>
+      <td class="mono" style="font-size:12px">${esc(r.ip)}</td></tr>`).join("")}</tbody></table></div>` : "Sin actividad registrada.";
+  }).catch(() => {});
   renderTwoFactor(); renderApiKeys();
   $("#notify").onchange = async (e) => {
     try { const r = await api("POST", "/me/notifications", { notify_email: e.target.checked }); ME.notify_email = r.notify_email; toast("Preferencia guardada"); }
@@ -348,6 +358,7 @@ async function viewVM(id) {
         ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
         <button class="btn" id="resize" ${diskLocked ? "disabled" : ""}>Cambiar plan</button>
         <button class="btn" id="migrate" ${diskLocked ? "disabled" : ""}>Migrar a otro nodo</button>
+        <a class="btn" href="#/admin/audit?vm_id=${vm.id}">Historial de auditoría</a>
         <button class="btn danger" id="delete" ${vm.status === "deleting" ? "disabled" : ""}>Eliminar servidor</button></div></div>` : ""}
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><div class="row between"><h2>Snapshots</h2><span class="muted" id="snap-count"></span></div>
@@ -941,6 +952,63 @@ async function viewTraffic() {
   timers.push(setTimeout(route, 60000));
 }
 
+// ---------------- auditoría ----------------
+const AUDIT_LABELS = {
+  "auth.login": "Inicio de sesión", "auth.logout": "Cierre de sesión", "auth.acceso_directo": "Acceso directo (WHMCS)",
+  "2fa.preparar": "2FA: preparar", "2fa.activar": "2FA activado", "2fa.desactivar": "2FA desactivado", "2fa.códigos_nuevos": "2FA: códigos nuevos",
+  "apikey.crear": "Clave de API creada", "apikey.revocar": "Clave de API revocada", "cuenta.contraseña": "Contraseña cambiada", "cuenta.avisos": "Avisos por email",
+  "vm.crear": "Crear VM", "vm.eliminar": "Eliminar VM", "vm.energía": "Encender/apagar/reiniciar", "vm.reinstalar": "Reinstalar", "vm.consola": "Abrir consola VNC",
+  "vm.contraseña_root": "Contraseña root", "vm.iso": "Montar/expulsar ISO", "vm.rescate_entrar": "Entrar en rescate", "vm.rescate_salir": "Salir de rescate",
+  "vm.snapshot_crear": "Crear snapshot", "vm.snapshot_revertir": "Revertir snapshot", "vm.snapshot_borrar": "Borrar snapshot",
+  "vm.backup_crear": "Crear backup", "vm.backup_restaurar": "Restaurar backup", "vm.backup_borrar": "Borrar backup",
+  "vm.suspender": "Suspender VM", "vm.reactivar": "Reactivar VM", "vm.cambiar_plan": "Cambiar plan", "vm.migrar": "Migrar VM",
+  "vm.aplicar_red": "Aplicar red", "vm.ipv6_asignar": "Asignar IPv6", "vm.ipv6_quitar": "Quitar IPv6",
+  "vm.tráfico_reset": "Tráfico a cero", "vm.tráfico_exención": "Exención de tráfico",
+  "usuario.crear": "Crear usuario", "usuario.editar": "Editar usuario", "usuario.eliminar": "Eliminar usuario", "usuario.2fa_quitar": "Quitar 2FA a usuario",
+  "usuario.acceso_directo_emitir": "Emitir acceso directo", "ajustes.guardar": "Guardar ajustes",
+  "nodo.crear": "Crear nodo", "nodo.editar": "Editar nodo", "nodo.eliminar": "Eliminar nodo",
+};
+
+async function viewAudit(query) {
+  const f = Object.fromEntries(query.entries());
+  const page = Number(f.page || 1);
+  const qs = new URLSearchParams(Object.entries(f).filter(([k, v]) => v && k !== "page"));
+  const r = await api("GET", `/admin/audit?${qs}&page=${page}&per_page=50`);
+  const pages = Math.max(1, Math.ceil(r.total / r.per_page));
+  const go = (p) => { const q = new URLSearchParams(qs); if (p > 1) q.set("page", p); location.hash = `#/admin/audit${q.toString() ? "?" + q : ""}`; };
+  shell("/admin/audit", `<div class="row between"><h1>Auditoría</h1><div class="row">
+      <button class="btn" id="verify">Verificar integridad</button><a class="btn" href="/api/admin/audit.csv?${qs}">Exportar CSV</a></div></div>
+    <div class="card"><form id="af" class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));align-items:end">
+      ${field({ name: "user", label: "Usuario (email)" }, f.user)}${field({ name: "action", label: "Acción contiene" }, f.action)}
+      ${field({ name: "vm_id", label: "VM #" }, f.vm_id)}${field({ name: "ip", label: "IP" }, f.ip)}
+      ${field({ name: "since", label: "Desde", type: "date" }, f.since)}${field({ name: "until", label: "Hasta", type: "date" }, f.until)}
+      ${field({ name: "failed", label: "Solo fallidas", type: "checkbox" }, f.failed === "true")}
+      <div class="row"><button class="btn primary">Filtrar</button><a class="btn" href="#/admin/audit">Limpiar</a></div></form></div>
+    <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Acción</th><th>Objetivo</th><th>Resultado</th><th>IP</th></tr></thead><tbody>
+      ${r.items.map((e) => `<tr><td class="muted" style="font-size:12px;white-space:nowrap">${fmtDate(e.created_at)}</td>
+        <td>${esc(e.user || "—")}<div class="muted" style="font-size:12px">${esc(e.via)}</div></td>
+        <td>${esc(AUDIT_LABELS[e.action] || e.action)}</td>
+        <td>${e.vm_id ? `<a href="#/vm/${e.vm_id}">${esc(e.target)}</a>` : esc(e.target)}</td>
+        <td>${e.success ? badge("done", "", "correcto") : badge("failed", "", "fallido")}<div class="muted" style="font-size:12px">${esc(e.detail)}</div></td>
+        <td class="mono" style="font-size:12px">${esc(e.ip)}</td></tr>`).join("")}</tbody></table></div>
+      <div class="row between" style="margin-top:12px"><span class="muted">${r.total} entradas · página ${page} de ${pages}</span>
+        <div class="row"><button class="btn sm" id="prev" ${page <= 1 ? "disabled" : ""}>← Anterior</button><button class="btn sm" id="next" ${page >= pages ? "disabled" : ""}>Siguiente →</button></div></div>`
+      : `<div class="empty">Sin entradas con esos filtros.</div>`}</div>`);
+  $("#af").onsubmit = (e) => {
+    e.preventDefault(); const d = formData(e.target); const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(d)) if (v !== null && v !== false && v !== "") q.set(k, v === true ? "true" : v);
+    location.hash = `#/admin/audit${q.toString() ? "?" + q : ""}`;
+  };
+  const pv = $("#prev"), nx = $("#next");
+  if (pv) pv.onclick = () => go(page - 1);
+  if (nx) nx.onclick = () => go(page + 1);
+  $("#verify").onclick = async () => {
+    const v = await api("GET", "/admin/audit/verify");
+    v.ok ? toast(`Integridad correcta: ${v.checked} entradas encadenadas sin alteraciones`)
+      : toast(`¡Registro alterado! Entrada #${v.bad_id}: ${v.reason} (comprobadas ${v.checked} antes)`, true);
+  };
+}
+
 // ---------------- ISOs ----------------
 async function viewIsos() {
   shell("/admin/isos", `<div class="row between"><h1>ISOs</h1><button class="btn primary" id="new">+ Añadir ISO</button></div>
@@ -1054,6 +1122,8 @@ async function viewSettings() {
         (dos discos de la misma imagen comparten el UUID del sistema de archivos y el rescate podría arrancar el disco del cliente).</p>
       <div class="form-grid">${field({ name: "rescue_template", label: "Plantilla de rescate", options: tplOpts }, s.rescue_template)}
         ${field({ name: "rescue_template_alt", label: "Alternativa (otra distribución)", options: tplOpts }, s.rescue_template_alt)}</div>
+      <h2 style="margin-top:20px">Registro de auditoría</h2>
+      <div class="form-grid">${field({ name: "audit_days", label: "Días que se conserva (0 = siempre)" }, s.audit_days)}</div>
       <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>
     <div class="card"><h2>Enviar email de prueba</h2><form id="test" class="row" style="flex-wrap:nowrap">
       <input name="to" type="email" required value="${esc(ME.email)}"><button class="btn" style="white-space:nowrap">Enviar prueba</button></form>
@@ -1096,7 +1166,8 @@ async function viewTasks() {
 // ---------------- router ----------------
 async function route() {
   timers.forEach((t) => { clearTimeout(t); clearInterval(t); }); timers = [];
-  const h = location.hash.slice(1) || "/";
+  const [h, qs] = (location.hash.slice(1) || "/").split("?");
+  const query = new URLSearchParams(qs || "");
   if (h === "/login") return viewLogin();
   if (!ME) {
     try { ME = await api("GET", "/me"); } catch { return; }
@@ -1120,6 +1191,7 @@ async function route() {
     else if (h === "/admin/traffic") await viewTraffic();
     else if (h === "/admin/storages") await viewStorages();
     else if (h === "/admin/isos") await viewIsos();
+    else if (h === "/admin/audit") await viewAudit(query);
     else if (h === "/admin/settings") await viewSettings();
     else location.hash = "#/";
   } catch (e) { if (ME) toast(e.message, true); }

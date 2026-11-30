@@ -26,6 +26,7 @@ DEFAULTS = {
     "notify_backup_failed": "true", "notify_node_offline": "true",
     # modo rescate: plantilla (id) y alternativa para VMs creadas con esa misma plantilla
     "rescue_template": "", "rescue_template_alt": "",
+    "audit_days": "365",  # días que se conserva el registro de auditoría (0 = siempre)
 }
 SECRET_KEYS = {"smtp_password"}
 EVENTS = {

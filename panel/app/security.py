@@ -109,6 +109,7 @@ def user_from_api_key(request: Request, db: Session) -> User | None:
         k.last_used_at, k.last_used_ip = now, ip
         db.commit()
     request.state.api_key_id = k.id
+    request.state.api_key_name = k.name
     return k.user
 
 
@@ -116,6 +117,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user = user_from_token(request.cookies.get(COOKIE), db) or user_from_api_key(request, db)
     if not user:
         raise HTTPException(401, "no autenticado")
+    request.state.user = user  # para el registro de auditoría
     return user
 
 

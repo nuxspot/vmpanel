@@ -56,6 +56,7 @@ en el navegador.
 - Contraseñas con scrypt, cookie de sesión `HttpOnly` + `SameSite=Strict`, comprobación de `Origin` en el websocket.
 - Verificación en dos pasos (TOTP) con códigos de recuperación, y límite de intentos de inicio de sesión.
 - Claves de API con hash, opción de solo lectura y lista de IPs permitidas.
+- Registro de auditoría encadenado (detecta filas editadas o borradas), con exportación CSV.
 - Las sesiones se invalidan al cambiar la contraseña.
 
 ## Instalación en Ubuntu 22.04 / 24.04
@@ -315,6 +316,28 @@ su hash.
 curl -H "Authorization: Bearer vmp_xxxxxxxxxxxx_..." https://panel.ejemplo.com/api/vms
 ```
 
+## Registro de auditoría
+
+**Admin → Auditoría** muestra quién hizo qué, cuándo, desde qué IP y con qué resultado:
+
+- **Qué se registra:**
+  - **Toda petición que modifica algo:** crear, borrar, encender, reinstalar, cambiar planes, ajustes, usuarios…
+    También los intentos sin permiso o sin autenticar.
+  - **Accesos:** inicios de sesión (correctos y fallidos, con el motivo), cierres de sesión, acceso directo
+    desde WHMCS y apertura de la consola VNC.
+  - **Acciones automáticas del sistema**, como la limitación o suspensión por tráfico.
+- **Cómo se hizo:** cada entrada dice si fue con **sesión** o con qué **clave de API** («clave de API «WHMCS»»).
+- **Nunca se guarda el cuerpo de las peticiones**, así que no quedan contraseñas ni claves.
+- **Filtros** por usuario, acción, VM, IP, fechas y «solo fallidas», y **exportación CSV**. Las celdas que podrían
+  ejecutarse como fórmula en una hoja de cálculo se neutralizan. Desde la ficha de una VM, «Historial de
+  auditoría» abre su historial.
+- **Integridad:** cada entrada guarda el hash de la anterior. **«Verificar integridad»** detecta entradas
+  editadas o borradas directamente en la base de datos. Protege frente a manipulaciones puntuales; frente a
+  alguien con control total del servidor del panel, exporta el CSV periódicamente a otro sitio.
+- **Retención:** 365 días por defecto (**Ajustes → Registro de auditoría**; 0 = siempre).
+- **Para cada usuario:** en **Mi cuenta** ve la actividad reciente de su cuenta (inicios de sesión con IP, 2FA,
+  claves), para detectar accesos que no reconozca.
+
 ## ISOs y modo rescate
 
 **ISOs.** En **Admin → ISOs** se añaden por URL, con SHA-256 opcional (recomendado):
@@ -446,6 +469,6 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.
 - [x] 2FA (TOTP) y claves de API.
 - [x] Módulo de WHMCS (crear, suspender, terminar, cambiar plan y contraseña, acceso directo, consumo).
-- [ ] Registro de auditoría.
+- [x] Registro de auditoría (encadenado, filtros, CSV, actividad por usuario).
 - [ ] Gráficas históricas (guardar las estadísticas en series temporales).
 - [ ] Contenedores LXC además de KVM.

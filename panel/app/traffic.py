@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import func, select
 
-from . import agent_client, config, notify
+from . import agent_client, audit, config, notify
 from .db import SessionLocal
 from .models import VM, Node, Task, TrafficDaily
 
@@ -105,6 +105,7 @@ def node_ok(db, node: Node):
 # ---------------- límite ----------------
 def _log(db, vm, action, message):
     db.add(Task(vm_id=vm.id, action=action, status="done", message=message))
+    audit.record(f"sistema.{action}", via="sistema", target=f"VM {vm.hostname} (#{vm.id})", vm_id=vm.id, detail=message)
 
 
 def enforce(db, only_vm: VM | None = None):

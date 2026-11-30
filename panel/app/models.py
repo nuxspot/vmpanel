@@ -247,6 +247,26 @@ class ApiKey(Base):
     user: Mapped["User"] = relationship()
 
 
+class AuditLog(Base):
+    """Registro de auditoría. Cada fila guarda el hash de la anterior + su contenido (cadena): si alguien edita
+    o borra filas directamente en la base de datos, la verificación lo detecta."""
+    __tablename__ = "audit_log"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=now, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(nullable=True, index=True)  # sin FK: el registro sobrevive al usuario
+    user_email: Mapped[str] = mapped_column(String(255), default="")
+    via: Mapped[str] = mapped_column(String(120), default="")  # sesión | clave de API «x» | sistema | acceso directo
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    action: Mapped[str] = mapped_column(String(80), index=True)
+    target: Mapped[str] = mapped_column(String(255), default="")  # p. ej. «VM web1.ejemplo.com (#12)»
+    vm_id: Mapped[Optional[int]] = mapped_column(nullable=True, index=True)
+    success: Mapped[bool] = mapped_column(default=True)
+    detail: Mapped[str] = mapped_column(Text, default="")
+    prev_hash: Mapped[str] = mapped_column(String(64), default="")
+    hash: Mapped[str] = mapped_column(String(64), default="")
+
+
 class Setting(Base):
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
