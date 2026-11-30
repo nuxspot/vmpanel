@@ -153,6 +153,14 @@ class NotifyPrefs(BaseModel):
     notify_email: bool
 
 
+class VMResize(BaseModel):
+    plan_id: int
+
+
+class VMMigrate(BaseModel):
+    node_id: int
+
+
 class RootPassword(BaseModel):
     password: Optional[str] = Field(default=None, min_length=8, max_length=128)  # None = generar
 

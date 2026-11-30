@@ -12,7 +12,8 @@ import libvirt  # python3-libvirt
 
 from .. import config, guest, guestnet, nwfilters, routing
 from ..cloudinit import build_seed_iso
-from .base import DriverError, VMSpec, backup_path, check_snap_name, qemu_img, virtual_size
+from .base import (DriverError, VMSpec, backup_path, check_snap_name, migration_files, qemu_img,
+                   virtual_size)
 
 STATE_NAMES = {
     libvirt.VIR_DOMAIN_NOSTATE: "unknown", libvirt.VIR_DOMAIN_RUNNING: "running",
@@ -173,6 +174,99 @@ class LibvirtDriver:
     def reinstall(self, spec: VMSpec):
         self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
+
+    # ---------- migración entre nodos ----------
+    def export_prepare(self, uuid: str) -> dict:
+        """La VM debe estar apagada. Devuelve sus archivos y la definición de sus snapshots."""
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            if dom.isActive():
+                raise DriverError("la VM tiene que estar apagada para exportarla")
+            snaps = [s.getXMLDesc(0) for s in dom.listAllSnapshots()]
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+        return {"files": migration_files(uuid), "snapshots": snaps}
+
+    def define_imported(self, spec: VMSpec, snapshots: list[str], start: bool):
+        """Tras copiar los archivos: definir la VM, redefinir sus snapshots (viven dentro del qcow2) y arrancarla."""
+        disk, seed = self._paths(spec.uuid)
+        qemu_img("check", disk)
+        conn = self._conn()
+        try:
+            if spec.ip6:
+                nwfilters.ensure(conn)
+            dom = conn.defineXML(self._domain_xml(spec, disk, seed))
+            dom.setAutostart(1)
+            for xml in snapshots:
+                dom.snapshotCreateXML(xml, libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_REDEFINE)
+            if start:
+                dom.create()
+                self._after_start(dom)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    # ---------- cambio de plan ----------
+    def resize(self, uuid: str, vcpus: int, ram_mb: int, disk_gb: int, cpu_percent: int, net_speed_mbps: int) -> dict:
+        """Aplica nuevos recursos. Disco: solo crecer (en caliente). CPU %/red: en caliente.
+        vCPU/RAM: cambian la definición y, si la VM está encendida, se apaga ordenadamente y se arranca."""
+        disk, _ = self._paths(uuid)
+        out = {"rebooted": False, "disk_grown": False, "fs_grown": False}
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            active = bool(dom.isActive())
+            current = dom.blockInfo("vda")[0] if active else virtual_size(disk)
+            target = disk_gb * 1024**3
+            if target < current:
+                raise DriverError(f"no se puede reducir el disco ({current // 1024**3} GB -> {disk_gb} GB)")
+            if target > current:
+                if active:
+                    dom.blockResize("vda", target, libvirt.VIR_DOMAIN_BLOCK_RESIZE_BYTES)
+                else:
+                    qemu_img("resize", disk, f"{disk_gb}G")
+                out["disk_grown"] = True
+
+            flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if active else 0)
+            quota = int(100000 * cpu_percent / 100) if cpu_percent else -1  # -1 = sin límite
+            dom.setSchedulerParametersFlags({"vcpu_period": 100000, "vcpu_quota": quota}, flags)
+
+            root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+            cur_vcpus = int(root.findtext("vcpu"))
+            mem = root.find("memory")
+            cur_mb = int(mem.text) // 1024 if mem.get("unit", "KiB") == "KiB" else int(mem.text)
+            if (cur_vcpus, cur_mb) != (vcpus, ram_mb):
+                root.find("vcpu").text = str(vcpus)
+                for tag in ("memory", "currentMemory"):
+                    el = root.find(tag)
+                    if el is not None:
+                        el.set("unit", "MiB")
+                        el.text = str(ram_mb)
+                conn.defineXML(ET.tostring(root, encoding="unicode"))
+                if active:  # vCPU/RAM solo cambian con un arranque en frío (reset no basta)
+                    self._shutdown_wait(dom)
+                    dom = conn.lookupByName(_dom_name(uuid))
+                    dom.create()
+                    self._after_start(dom)
+                    out["rebooted"] = True
+            if out["disk_grown"] and active and not out["rebooted"]:
+                # ampliar partición y sistema de archivos ya (cloud-init lo hace en cada arranque de todos modos)
+                try:
+                    code, _, _ = guest.run_script(dom, "cloud-init single --name growpart --frequency always >/dev/null 2>&1; "
+                                                       "cloud-init single --name resizefs --frequency always >/dev/null 2>&1; exit 0")
+                    out["fs_grown"] = code == 0
+                except DriverError:
+                    pass  # sin agente de QEMU: se amplía en el próximo arranque
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+        self.set_net_speed(uuid, net_speed_mbps)
+        return out
 
     # ---------- agente de QEMU: contraseña y red sin reinstalar ----------
     def guest_info(self, uuid: str) -> dict:

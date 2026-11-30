@@ -67,6 +67,35 @@ def check_snap_name(name: str) -> str:
     return name
 
 
+MIGRATION_NAME = re.compile(r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.qcow2)$")
+
+
+def migration_path(uuid: str, name: str) -> str:
+    """Dónde va cada archivo de una VM al migrarla (mismas rutas en todos los nodos)."""
+    if not MIGRATION_NAME.match(name):
+        raise DriverError(f"archivo de migración inválido: {name}")
+    if name == "disk.qcow2":
+        return os.path.join(config.STORAGE_DIR, f"{uuid}.qcow2")
+    if name == "seed.iso":
+        return os.path.join(config.STORAGE_DIR, f"{uuid}-seed.iso")
+    return backup_path(uuid, int(name[7:-6]))
+
+
+def migration_files(uuid: str) -> dict[str, str]:
+    """Archivos existentes de una VM: disco, ISO de cloud-init y backups locales."""
+    out = {}
+    for name in ("disk.qcow2", "seed.iso"):
+        p = migration_path(uuid, name)
+        if os.path.isfile(p):
+            out[name] = p
+    bdir = os.path.join(config.BACKUP_DIR, uuid)
+    if os.path.isdir(bdir):
+        for f in sorted(os.listdir(bdir)):
+            if re.match(r"^[0-9]+\.qcow2$", f):
+                out[f"backup-{f[:-6]}.qcow2"] = os.path.join(bdir, f)
+    return out
+
+
 def backup_path(uuid: str, backup_id: int) -> str:
     return os.path.join(config.BACKUP_DIR, uuid, f"{int(backup_id)}.qcow2")
 

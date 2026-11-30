@@ -27,6 +27,7 @@ en el navegador.
 - Creación de VMs con elección automática del nodo más libre.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
 - Backups automáticos diarios por plan con rotación, y vista global de backups y espacio ocupado.
+- Cambio de plan (subir o bajar) y migración de VMs entre nodos.
 - Backups remotos en S3 (Amazon, Backblaze B2, Wasabi, Cloudflare R2, MinIO…) o SFTP, asignados por plan.
 - Avisos por email: tráfico al 80 % y al 100 %, backups fallidos y nodos caídos o recuperados.
 - Contador de tráfico mensual con límite por plan: reduce la velocidad o suspende al superarlo, y lo
@@ -253,6 +254,38 @@ borre. Así nunca hay dos VMs con la misma IP configurada. La lista de IPs del p
 No se puede cambiar el modo de un pool que tiene IPs asignadas. Para pasar VMs de un modo a otro, crea un pool
 nuevo y reinstálalas en él.
 
+## Cambiar de plan y migrar entre nodos
+
+En la ficha de la VM (administración):
+
+**Cambiar plan.** Se puede subir o bajar de plan:
+- **Disco:** solo puede **crecer**, porque reducirlo rompería el sistema de archivos. Por eso el selector solo
+  ofrece planes con disco suficiente. Se amplía en caliente, y la partición y el sistema de archivos crecen
+  al momento con el agente de QEMU, o en el siguiente arranque mediante cloud-init.
+- **Límite de CPU y velocidad de red:** cambian en caliente.
+- **vCPU y RAM:** la VM se apaga ordenadamente y vuelve a arrancar (1-2 minutos), porque un reinicio normal no
+  basta para aplicarlos.
+- **Antes de empezar** se comprueba que el nodo tenga capacidad según sus límites. El límite de tráfico del
+  nuevo plan se aplica al momento (subir de plan levanta una limitación).
+
+**Migrar a otro nodo.** Es una migración en frío: la VM está sin servicio mientras se copia.
+1. **Antes de empezar:** se comprueba que ambos nodos respondan, que el destino tenga capacidad y que haya IPs
+   para sustituir las que no sirvan allí.
+2. **En el origen:** la VM se apaga ordenadamente. El nodo emite un **ticket temporal** (6 horas, solo para los
+   archivos de esa VM).
+3. **La copia:** el destino descarga con ese ticket el disco, la ISO de cloud-init y los **backups locales**,
+   verificando el certificado TLS del origen y el tamaño de cada archivo. Los nodos nunca conocen el token de
+   control de los demás. El destino debe poder conectar con el puerto del agente del origen.
+4. **En el destino:** se define la VM, se **redefinen sus snapshots** (viajan dentro del disco) y se arranca si
+   estaba encendida.
+5. **Las IPs:** si pertenecen a un pool de un nodo concreto (el origen), se sustituyen por IPs libres del
+   destino y se configuran dentro de la VM con el agente de QEMU. Las de pools globales (sin nodo) se conservan.
+   Recuerda que muchos proveedores asocian las IPs adicionales a un servidor concreto.
+6. **Al terminar:** se borran del origen el disco y los backups locales. Los backups remotos (S3/SFTP) no se
+   tocan.
+
+**Si algo falla**, se limpia el destino, se devuelven las IPs y la VM vuelve a arrancar en el origen.
+
 ## Agente de QEMU: cambios sin reinstalar
 
 Las VMs nuevas instalan `qemu-guest-agent` en el primer arranque, mediante cloud-init. En Alma y Rocky también
@@ -354,7 +387,8 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Modo de red enrutado sin bridge (IPv4 e IPv6).
 - [x] Aplicar cambios de IP o MAC sin reinstalar la VM, y cambiar la contraseña de root (agente de QEMU).
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
-- [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
+- [x] Cambiar de plan (subir/bajar) y migración en frío entre nodos.
+- [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
 - [ ] Montaje de ISOs propias y modo rescate.
 - [ ] 2FA, API keys para clientes, módulo de WHMCS y registro de auditoría.
 - [ ] Gráficas históricas (guardar las estadísticas en series temporales).

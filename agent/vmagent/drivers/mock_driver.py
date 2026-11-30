@@ -7,7 +7,7 @@ import threading
 import time
 
 from .. import config
-from .base import DriverError, VMSpec, backup_path, check_snap_name
+from .base import DriverError, VMSpec, backup_path, check_snap_name, migration_files, migration_path
 
 _lock = threading.Lock()
 STATE_FILE = os.environ.get("VMAGENT_MOCK_STATE", "/tmp/vmagent-mock.json")
@@ -36,6 +36,12 @@ class MockDriver:
 
     def create(self, spec: VMSpec):
         time.sleep(2)  # simula la copia del disco
+        # disco y seed "reales" (pequeños) para poder probar la migración entre nodos
+        for name in ("disk.qcow2", "seed.iso"):
+            p = migration_path(spec.uuid, name)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(spec.uuid.encode() + os.urandom(512 * 1024 if name == "disk.qcow2" else 4096))
         with _lock:
             d = self._load()
             d[spec.uuid] = {"state": "running", "ram_mb": spec.ram_mb, "disk_gb": spec.disk_gb,
@@ -63,6 +69,10 @@ class MockDriver:
             self._save(d)
 
     def delete(self, uuid, purge_backups=True):
+        for name in ("disk.qcow2", "seed.iso"):
+            p = migration_path(uuid, name)
+            if os.path.exists(p):
+                os.remove(p)
         if purge_backups:
             shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
         with _lock:
@@ -218,3 +228,47 @@ class MockDriver:
             self._save(d)
         time.sleep(1)
         return {"ok": True, "rebooted": rebooted}
+
+    # ---- cambio de plan simulado ----
+    def resize(self, uuid, vcpus, ram_mb, disk_gb, cpu_percent, net_speed_mbps):
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            if disk_gb < v["disk_gb"]:
+                raise DriverError(f"no se puede reducir el disco ({v['disk_gb']} GB -> {disk_gb} GB)")
+            rebooted = v["state"] == "running" and (v["vcpus"], v["ram_mb"]) != (vcpus, ram_mb)
+            grown = disk_gb > v["disk_gb"]
+            v.update(vcpus=vcpus, ram_mb=ram_mb, disk_gb=disk_gb, cpu_percent=cpu_percent, net_speed_mbps=net_speed_mbps)
+            self._save(d)
+        time.sleep(1)
+        return {"rebooted": rebooted, "disk_grown": grown, "fs_grown": grown and not rebooted}
+
+    # ---- migración simulada ----
+    def export_prepare(self, uuid):
+        v = self._vm(self._load(), uuid)
+        if v["state"] == "running":
+            raise DriverError("la VM tiene que estar apagada para exportarla")
+        snaps = [f"<domainsnapshot><name>{n}</name><description>{s.get('description','')}</description></domainsnapshot>"
+                 for n, s in v.get("snapshots", {}).items()]
+        return {"files": migration_files(uuid), "snapshots": snaps}
+
+    def define_imported(self, spec, snapshots, start):
+        import xml.etree.ElementTree as ET
+        if os.environ.get("VMAGENT_MOCK_IMPORT_FAIL"):
+            raise DriverError("fallo simulado al definir la VM importada")
+        with open(migration_path(spec.uuid, "disk.qcow2"), "rb") as f:
+            if f.read(36) != spec.uuid.encode():
+                raise DriverError("el disco recibido no corresponde a esta VM")
+        with _lock:
+            d = self._load()
+            snaps = {}
+            for x in snapshots:
+                r = ET.fromstring(x)
+                snaps[r.findtext("name")] = {"name": r.findtext("name"), "description": r.findtext("description") or "",
+                                             "created": int(time.time()), "state": "shutoff"}
+            d[spec.uuid] = {"state": "running" if start else "stopped", "ram_mb": spec.ram_mb, "disk_gb": spec.disk_gb,
+                            "vcpus": spec.vcpus, "net_speed_mbps": spec.net_speed_mbps, "snapshots": snaps,
+                            "net": {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix, "gateway": spec.gateway,
+                                    "mac": spec.mac, "ip6": spec.ip6, "prefix6": spec.prefix6 if spec.ip6 else None,
+                                    "gateway6": spec.gateway6}}
+            self._save(d)

@@ -50,9 +50,10 @@ const fmtBytes = (b) => {
 };
 const LABELS = { running: "encendido", stopped: "apagado", creating: "creando", reinstalling: "reinstalando", deleting: "eliminando",
   error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin",
-  restoring: "restaurando", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
+  restoring: "aplicando cambios", resizing: "cambiando plan", migrating: "migrando", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
 const badge = (s, extra = "", label) => `<span class="badge ${esc(s)} ${extra}">${esc(label || LABELS[s] || s)}</span>`;
 const LOCALE = "es-ES";
+const BUSY_STATES = ["creating", "reinstalling", "deleting", "restoring", "resizing", "migrating"];
 const fmtDate = (s) => new Date(s).toLocaleString(LOCALE);
 const vmBadges = (v) => (v.suspended ? badge("suspended", "", v.suspend_reason === "traffic" ? "suspendido (tráfico)" : "suspendido") : badge(v.status, "live"))
   + (v.throttled ? " " + badge("pending", "", "velocidad limitada") : "");
@@ -217,13 +218,13 @@ function vmTable(vms, admin) {
 async function viewMyVMs() {
   const vms = await api("GET", "/vms");
   shell("/", `<h1>Mis servidores</h1><div class="card">${vmTable(vms, false)}</div>`);
-  if (vms.some((v) => ["creating", "reinstalling", "deleting"].includes(v.status))) timers.push(setTimeout(route, 4000));
+  if (vms.some((v) => BUSY_STATES.includes(v.status))) timers.push(setTimeout(route, 4000));
 }
 
 async function viewVM(id) {
   let vm = await api("GET", `/vms/${id}?sync=true`);
   const templates = await api("GET", "/templates");
-  const busy = () => ["creating", "reinstalling", "deleting", "restoring"].includes(vm.status);
+  const busy = () => BUSY_STATES.includes(vm.status);
 
   const render = () => {
     const locked = busy() || (vm.suspended && !ME.is_admin);
@@ -263,6 +264,8 @@ async function viewVM(id) {
       </div>
       ${ME.is_admin ? `<div class="card"><h2>Administración</h2><div class="row">
         ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
+        <button class="btn" id="resize" ${locked ? "disabled" : ""}>Cambiar plan</button>
+        <button class="btn" id="migrate" ${locked ? "disabled" : ""}>Migrar a otro nodo</button>
         <button class="btn danger" id="delete" ${vm.status === "deleting" ? "disabled" : ""}>Eliminar servidor</button></div></div>` : ""}
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><div class="row between"><h2>Snapshots</h2><span class="muted" id="snap-count"></span></div>
@@ -296,6 +299,41 @@ async function viewVM(id) {
       const s = $("#suspend"), u = $("#unsuspend");
       if (s) s.onclick = () => confirmBox("El servidor se apagará y el cliente no podrá usarlo.", async () => { vm = await api("POST", `/admin/vms/${id}/suspend`); render(); });
       if (u) u.onclick = async () => { vm = await api("POST", `/admin/vms/${id}/unsuspend`); render(); };
+      $("#resize").onclick = async () => {
+        const o = await api("GET", "/admin/options");
+        const plans = o.plans.filter((p) => p.disk_gb >= vm.disk_gb);
+        formModal(`Cambiar el plan de ${vm.hostname}`, [
+          { name: "plan_id", label: "Nuevo plan", int: true, full: true, options: plans.map((p) => ({ value: p.id,
+            label: `${p.name} — ${p.vcpus} vCPU, ${fmtMB(p.ram_mb)}, ${p.disk_gb} GB${p.name === vm.plan ? " (actual)" : ""}` })) },
+        ], null, async (d) => {
+          const p = plans.find((x) => x.id === d.plan_id);
+          const restart = vm.status === "running" && (p.vcpus !== vm.vcpus || p.ram_mb !== vm.ram_mb);
+          closeModal();
+          confirmBox(`${vm.hostname} pasará a ${p.name}.` + (restart ? " Para cambiar vCPU/RAM se apagará ordenadamente y volverá a arrancar (1-2 minutos sin servicio)." : "")
+            + (p.disk_gb > vm.disk_gb ? " El disco se ampliará en caliente." : ""), async () => {
+            await api("POST", `/admin/vms/${id}/resize`, { plan_id: p.id }); toast("Cambiando plan…"); vm = await api("GET", `/vms/${id}`); render();
+          }, false);
+        }, "Continuar");
+        const note = document.createElement("p"); note.className = "muted";
+        note.textContent = `Solo aparecen los planes con al menos ${vm.disk_gb} GB de disco: un disco no se puede reducir sin perder datos.`;
+        $("#modal-box form").prepend(note);
+      };
+      $("#migrate").onclick = async () => {
+        const o = await api("GET", "/admin/options");
+        const nodes = o.nodes.filter((n) => n.id !== vm.node_id);
+        if (!nodes.length) return toast("No hay otros nodos habilitados", true);
+        formModal(`Migrar ${vm.hostname}`, [
+          { name: "node_id", label: "Nodo destino", int: true, full: true, options: nodes.map((n) => ({ value: n.id, label: n.name })) },
+        ], null, async (d) => {
+          closeModal();
+          confirmBox(`${vm.hostname} se apagará, se copiará al nodo destino (disco, snapshots y backups locales) y arrancará allí. `
+            + "Estará sin servicio mientras dure la copia. Si sus IPs pertenecen a un pool de este nodo, recibirá IPs del destino.", async () => {
+            const r = await api("POST", `/admin/vms/${id}/migrate`, d);
+            toast(r.new_ips.length ? `Migrando: ${r.new_ips.join(", ")} se sustituirán por IPs del destino` : "Migrando…");
+            vm = await api("GET", `/vms/${id}`); render();
+          }, false);
+        }, "Continuar");
+      };
       const a6 = $("#ip6-add"), d6 = $("#ip6-del");
       if (a6) a6.onclick = async () => { try { vm = await api("POST", `/admin/vms/${id}/ipv6`); toast("IPv6 asignada: " + vm.ipv6); render(); } catch (e) { toast(e.message, true); } };
       if (d6) d6.onclick = () => confirmBox(`Se liberará la IPv6 ${vm.ipv6}.`, async () => { vm = await api("DELETE", `/admin/vms/${id}/ipv6`); render(); });
@@ -538,7 +576,7 @@ async function viewAdminVMs() {
       closeModal(); showSecret(`Contraseña root de ${r.vm.hostname}`, r.password); route();
     }, "Crear");
   };
-  if (vms.some((v) => ["creating", "reinstalling", "deleting"].includes(v.status))) timers.push(setTimeout(() => { if ($("#modal").classList.contains("hidden")) route(); }, 4000));
+  if (vms.some((v) => BUSY_STATES.includes(v.status))) timers.push(setTimeout(() => { if ($("#modal").classList.contains("hidden")) route(); }, 4000));
 }
 
 // CRUD genérico para nodos/planes/plantillas/usuarios

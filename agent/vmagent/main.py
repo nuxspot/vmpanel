@@ -9,13 +9,14 @@ import uuid as uuidlib
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from . import config
 from .drivers import get_driver
 from . import remote
-from .drivers.base import BusyError, DriverError, VMSpec, backup_path, vm_lock
+from .drivers.base import BusyError, DriverError, VMSpec, backup_path, migration_path, vm_lock
 from .remote import StorageSpec
 from .traffic import TrafficCounter
 
@@ -147,6 +148,136 @@ async def reinstall_vm(uuid: str, body: CreateVM):
     await run_in_threadpool(flush_traffic, uuid)
     await run_in_threadpool(_locked, uuid, driver.reinstall, VMSpec(**body.model_dump()))
     return {"ok": True}
+
+
+# ---------------- migración entre nodos ----------------
+# El origen emite un ticket temporal que solo da acceso a los archivos de esa VM; el destino los descarga
+# con él. Así los nodos no necesitan conocer el token de control de los demás.
+EXPORTS: dict[str, dict] = {}
+EXPORT_TTL = 6 * 3600
+
+
+@app.post("/vms/{uuid}/export", dependencies=[Depends(auth)])
+async def export_vm(uuid: str):
+    import secrets as _s
+    info = await run_in_threadpool(_run, driver.export_prepare, valid_uuid(uuid))
+    ticket = _s.token_urlsafe(32)
+    now = time.time()
+    for k in [k for k, v in EXPORTS.items() if v["expires"] < now]:
+        EXPORTS.pop(k, None)
+    EXPORTS[ticket] = {"uuid": uuid, "files": info["files"], "expires": now + EXPORT_TTL}
+    return {"ticket": ticket, "snapshots": info["snapshots"],
+            "files": [{"name": n, "size": os.path.getsize(p)} for n, p in info["files"].items()]}
+
+
+@app.get("/export/{ticket}/{name}")
+async def export_file(ticket: str, name: str):
+    """Sin token: el ticket es la credencial (largo, aleatorio, temporal y limitado a una VM)."""
+    t = EXPORTS.get(ticket)
+    if not t or t["expires"] < time.time() or name not in t["files"]:
+        raise HTTPException(404, "no encontrado")
+    return FileResponse(t["files"][name], media_type="application/octet-stream")
+
+
+@app.delete("/export/{ticket}", dependencies=[Depends(auth)])
+async def export_revoke(ticket: str):
+    EXPORTS.pop(ticket, None)
+    return {"ok": True}
+
+
+class ImportFile(BaseModel):
+    name: str = Field(pattern=r"^(disk\.qcow2|seed\.iso|backup-[0-9]+\.qcow2)$")
+    size: int = Field(ge=0)
+
+
+class ImportIn(BaseModel):
+    source_url: str = Field(pattern=r"^https?://")
+    source_cert: Optional[str] = None  # certificado del agente de origen (se fija, como hace el panel)
+    ticket: str = Field(min_length=20, max_length=100)
+    files: list[ImportFile]
+    snapshots: list[str] = []
+    spec: CreateVM
+    start: bool = True
+
+
+def _download(body: ImportIn):
+    import ssl
+
+    import httpx
+
+    verify: object = True
+    if body.source_url.startswith("https://"):
+        verify = ssl.create_default_context(cadata=body.source_cert) if body.source_cert else True
+    done = []
+    try:
+        with httpx.Client(verify=verify, timeout=httpx.Timeout(60, read=600)) as c:
+            for f in body.files:
+                dest = migration_path(body.spec.uuid, f.name)
+                if os.path.exists(dest):
+                    raise DriverError(f"{f.name} ya existe en este nodo (¿la VM ya está aquí?)")
+                os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+                part = dest + ".part"
+                url = f"{body.source_url.rstrip('/')}/export/{body.ticket}/{f.name}"
+                with c.stream("GET", url) as r:
+                    if r.status_code != 200:
+                        raise DriverError(f"el nodo de origen respondió {r.status_code} al pedir {f.name}")
+                    with open(part, "wb") as out:
+                        for chunk in r.iter_bytes(1024 * 1024):
+                            out.write(chunk)
+                if os.path.getsize(part) != f.size:
+                    raise DriverError(f"{f.name}: tamaño recibido {os.path.getsize(part)} != {f.size}")
+                os.replace(part, dest)
+                done.append(dest)
+    except httpx.HTTPError as e:
+        for p in done:
+            os.remove(p)
+        raise DriverError(f"no se pudo descargar del nodo de origen: {e}")
+    except Exception:
+        for p in done:
+            if os.path.exists(p):
+                os.remove(p)
+        raise
+    finally:
+        for f in body.files:
+            part = migration_path(body.spec.uuid, f.name) + ".part"
+            if os.path.exists(part):
+                os.remove(part)
+    return done
+
+
+@app.post("/vms/import", dependencies=[Depends(auth)])
+async def import_vm(body: ImportIn):
+    uuid = valid_uuid(body.spec.uuid)
+
+    def job():
+        files = _download(body)
+        try:
+            driver.define_imported(VMSpec(**body.spec.model_dump()), body.snapshots, body.start)
+        except Exception:
+            for p in files:
+                if os.path.exists(p):
+                    os.remove(p)
+            raise
+        return {"ok": True, "files": len(files)}
+    return {"job_id": start_job(uuid, job)}
+
+
+class ResizeIn(BaseModel):
+    vcpus: int = Field(ge=1, le=128)
+    ram_mb: int = Field(ge=256)
+    disk_gb: int = Field(ge=1)
+    cpu_percent: int = Field(default=0, ge=0)
+    net_speed_mbps: int = Field(default=0, ge=0)
+
+
+@app.post("/vms/{uuid}/resize", dependencies=[Depends(auth)])
+async def resize_vm(uuid: str, body: ResizeIn):
+    valid_uuid(uuid)
+
+    def job():
+        flush_traffic(uuid)
+        return driver.resize(uuid, **body.model_dump())
+    return {"job_id": start_job(uuid, job)}
 
 
 class PasswordIn(BaseModel):

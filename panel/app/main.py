@@ -22,7 +22,7 @@ from . import agent_client, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot,
                      Task, TrafficDaily, User)
-from .schemas import (ChangePassword, IPMacIn, RootPassword, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
+from .schemas import (ChangePassword, IPMacIn, RootPassword, VMMigrate, VMResize, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
@@ -63,7 +63,7 @@ def recover_interrupted():
     finally:
         db.close()
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-BUSY = ("creating", "reinstalling", "deleting", "restoring")
+BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating")
 SNAP_BUSY = ("creating", "reverting", "deleting")
 BACKUP_BUSY = ("pending", "running", "restoring", "deleting")
 fix_pool_families()
@@ -987,6 +987,89 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     t = new_task(db, vm, me, "create")
     tasks.start(t.id, vm.id, tasks.do_create(password, body.ssh_key))
     return {"vm": vm_out(db.get(VM, vm.id), True), "task_id": t.id, "password": password}
+
+
+def check_capacity(db, node: Node, vcpus: int, ram_mb: int, disk_gb: int, exclude_vm: VM | None = None):
+    u = node_usage(db, node.id)
+    if exclude_vm is not None and exclude_vm.node_id == node.id:
+        u = {"vcpus": u["vcpus"] - exclude_vm.vcpus, "ram_mb": u["ram_mb"] - exclude_vm.ram_mb,
+             "disk_gb": u["disk_gb"] - exclude_vm.disk_gb}
+    for limit, used, need, name in ((node.cpu_limit, u["vcpus"], vcpus, "vCPU"),
+                                    (node.ram_limit_mb, u["ram_mb"], ram_mb, "MB de RAM"),
+                                    (node.disk_limit_gb, u["disk_gb"], disk_gb, "GB de disco")):
+        if limit and used + need > limit:
+            raise HTTPException(409, f"el nodo {node.name} no tiene capacidad: {used} + {need} > {limit} {name}")
+
+
+@app.post("/api/admin/vms/{vm_id}/resize")
+def admin_resize(vm_id: int, body: VMResize, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Cambia el plan (subir o bajar). El disco nunca se reduce."""
+    vm = get_or_404(db, VM, vm_id)
+    plan = get_or_404(db, Plan, body.plan_id)
+    ensure_operable(vm, me)
+    if plan.id == vm.plan_id and (plan.vcpus, plan.ram_mb, plan.disk_gb) == (vm.vcpus, vm.ram_mb, vm.disk_gb):
+        raise HTTPException(400, "la VM ya tiene ese plan")
+    if plan.disk_gb < vm.disk_gb:
+        raise HTTPException(409, f"el plan {plan.name} tiene menos disco ({plan.disk_gb} GB) que la VM ({vm.disk_gb} GB): "
+                                 "no se puede reducir un disco sin perder datos")
+    check_capacity(db, vm.node, plan.vcpus, plan.ram_mb, plan.disk_gb, exclude_vm=vm)
+    was_running = vm.status == "running"
+    vm.status = "resizing"
+    db.commit()
+    t = new_task(db, vm, me, "resize")
+    tasks.start(t.id, vm.id, tasks.do_resize(plan.id, was_running), _restore_status(vm.id, was_running))
+    return {"task_id": t.id, "restart": was_running and (plan.vcpus, plan.ram_mb) != (vm.vcpus, vm.ram_mb)}
+
+
+def _restore_status(vm_id: int, was_running: bool):
+    def on_fail(db2, err):
+        v = db2.get(VM, vm_id)
+        if v and v.status == "error":
+            st = tasks._vm_state(v.node, v.uuid)
+            v.status = st if st in ("running", "stopped") else ("running" if was_running else "stopped")
+            db2.commit()
+    return on_fail
+
+
+@app.post("/api/admin/vms/{vm_id}/migrate")
+def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Migración en frío a otro nodo (la VM se apaga durante la copia)."""
+    vm = get_or_404(db, VM, vm_id)
+    tgt = get_or_404(db, Node, body.node_id)
+    ensure_operable(vm, me)
+    if tgt.id == vm.node_id:
+        raise HTTPException(400, "la VM ya está en ese nodo")
+    if not tgt.enabled:
+        raise HTTPException(409, f"el nodo {tgt.name} está deshabilitado")
+    check_capacity(db, tgt, vm.vcpus, vm.ram_mb, vm.disk_gb)
+    for n in (vm.node, tgt):
+        try:
+            agent_client.call(n, "GET", "/health", timeout=10)
+        except agent_client.AgentError as e:
+            raise HTTPException(502, str(e))
+    # comprobar ya que habrá IPs libres en el destino para las que no sirvan allí
+    replace = tasks.ips_to_replace(vm, tgt.id)
+    mode = None
+    for ip in sorted(replace, key=lambda i: i.pool.family):
+        q = select(IPAddress).join(IPPool).where(
+            IPAddress.vm_id.is_(None), IPPool.family == ip.pool.family,
+            (IPPool.node_id == tgt.id) | IPPool.node_id.is_(None),
+            ~IPPool.require_mac | IPAddress.mac.is_not(None))
+        if mode:
+            q = q.where(IPPool.mode == mode)
+        stale = stale_addresses(db)
+        cand = next((c for c in db.scalars(q) if c.address not in stale), None)
+        if not cand:
+            raise HTTPException(409, f"el nodo {tgt.name} no tiene IPv{ip.pool.family} libres para sustituir {ip.address}")
+        mode = mode or cand.pool.mode
+    was_running = vm.status == "running"
+    vm.status = "migrating"
+    db.commit()
+    t = new_task(db, vm, me, "migrate")
+    t.message = f"hacia {tgt.name}"
+    db.commit()
+    tasks.start(t.id, vm.id, tasks.do_migrate(tgt.id, allocate_ip), _restore_status(vm.id, was_running))
+    return {"task_id": t.id, "new_ips": [ip.address for ip in replace]}
 
 
 @app.post("/api/admin/vms/{vm_id}/apply-network")

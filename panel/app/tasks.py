@@ -2,8 +2,9 @@
 import json
 import logging
 import threading
+import time
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from . import agent_client, notify
 from .db import SessionLocal
@@ -41,9 +42,11 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
     return spec
 
 
-def _set_task(db, task_id, status, message=""):
+def _set_task(db, task_id, status, message=None):
     t = db.get(Task, task_id)
-    t.status, t.message = status, message
+    t.status = status
+    if message is not None:  # sin mensaje: conservar el que haya dejado la propia tarea
+        t.message = message
     db.commit()
 
 
@@ -63,7 +66,7 @@ def run(task_id: int, vm_id: int, fn, on_fail=None):
         log.exception("tarea %s falló", task_id)
         db.rollback()
         vm = db.get(VM, vm_id)
-        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring"):
+        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating"):
             vm.status = "error"
         if on_fail:
             on_fail(db, e)
@@ -116,6 +119,138 @@ def do_apply_network():
         agent_client.wait_job(vm.node, job, timeout=600)
         vm.net_applied, vm.mac, vm.status = sig, mac, "running"
         db.commit()
+    return fn
+
+
+def _vm_state(node, uuid) -> str:
+    try:
+        return agent_client.call(node, "GET", f"/vms/{uuid}", timeout=15)["state"]
+    except agent_client.AgentError:
+        return "unknown"
+
+
+# ---- cambio de plan ----
+def do_resize(plan_id: int, was_running: bool):
+    def fn(db, vm: VM):
+        from .models import Plan
+        plan = db.get(Plan, plan_id)
+        net = plan.throttle_mbps if vm.throttled else plan.net_speed_mbps
+        body = {"vcpus": plan.vcpus, "ram_mb": plan.ram_mb, "disk_gb": max(plan.disk_gb, vm.disk_gb),
+                "cpu_percent": plan.cpu_percent, "net_speed_mbps": net}
+        job = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/resize", body)["job_id"]
+        res = agent_client.wait_job(vm.node, job, timeout=900)
+        vm.plan_id, vm.vcpus, vm.ram_mb, vm.disk_gb = plan.id, plan.vcpus, plan.ram_mb, body["disk_gb"]
+        vm.net_speed_mbps, vm.cpu_percent = plan.net_speed_mbps, plan.cpu_percent
+        vm.status = "running" if was_running else "stopped"
+        t = db.scalar(select(Task).where(Task.vm_id == vm.id, Task.action == "resize").order_by(Task.id.desc()))
+        notes = [f"{plan.name}: {plan.vcpus} vCPU, {plan.ram_mb} MB, {body['disk_gb']} GB"]
+        if res.get("rebooted"):
+            notes.append("reiniciada para aplicar vCPU/RAM")
+        if res.get("disk_grown"):
+            notes.append("disco ampliado" + ("" if res.get("fs_grown") or res.get("rebooted") or not was_running
+                                             else "; el sistema de archivos crecerá en el próximo arranque"))
+        if t:
+            t.message = " · ".join(notes)
+        db.commit()
+        from . import traffic
+        traffic.enforce(db, vm)  # el nuevo plan puede cambiar el límite de tráfico (subir de plan lo levanta)
+    return fn
+
+
+# ---- migración entre nodos ----
+def ips_to_replace(vm: VM, target_id: int):
+    """IPs que no sirven en el nodo destino (pertenecen a un pool de otro nodo)."""
+    return [ip for ip in vm.ips if ip.pool.node_id not in (None, target_id)]
+
+
+def do_migrate(target_id: int, allocate):
+    """Migración en frío: apagar en origen, el destino descarga los archivos con un ticket, arrancar en destino.
+    allocate(db, node, family, mode) es la función del panel que reserva IPs libres."""
+    def fn(db, vm: VM):
+        from .models import Node
+        from . import traffic
+        src, tgt = vm.node, db.get(Node, target_id)
+        log_task = db.scalar(select(Task).where(Task.vm_id == vm.id, Task.action == "migrate").order_by(Task.id.desc()))
+        step = lambda m: (setattr(log_task, "message", m), db.commit()) if log_task else None  # noqa: E731
+        was_running = _vm_state(src, vm.uuid) == "running"
+        old_ips, new_ips, ticket, imported = list(vm.ips), [], None, False
+        try:
+            # 1. IPs nuevas si las actuales no sirven en el destino (mismo modo para v4 y v6)
+            replace = ips_to_replace(vm, tgt.id)
+            mode = None
+            for ip in sorted(replace, key=lambda i: i.pool.family):
+                n = allocate(db, tgt, ip.pool.family, mode)
+                mode = mode or n.pool.mode
+                new_ips.append((ip, n))
+            # 2. apagar en el origen
+            if was_running:
+                step("apagando en el origen")
+                agent_client.call(src, "POST", f"/vms/{vm.uuid}/shutdown")
+                for _ in range(60):
+                    if _vm_state(src, vm.uuid) != "running":
+                        break
+                    time.sleep(2)
+                else:
+                    agent_client.call(src, "POST", f"/vms/{vm.uuid}/stop")
+            traffic.collect(db)  # últimos bytes contados en el origen
+            # 3. exportar (ticket temporal) e importar en el destino
+            step("copiando al nodo destino")
+            exp = agent_client.call(src, "POST", f"/vms/{vm.uuid}/export", timeout=60)
+            ticket = exp["ticket"]
+            for old, new in new_ips:
+                old.vm_id, new.vm_id = None, vm.id
+            db.flush()
+            db.refresh(vm)
+            spec = build_spec(vm, None, None)
+            spec.update(bridge=tgt.bridge, password=None, ssh_key=None)
+            body = {"source_url": src.api_url, "source_cert": src.tls_cert or None, "ticket": ticket,
+                    "files": exp["files"], "snapshots": exp["snapshots"], "spec": spec, "start": was_running}
+            job = agent_client.call(tgt, "POST", "/vms/import", body, timeout=60)["job_id"]
+            imported = True
+            agent_client.wait_job(tgt, job, timeout=24 * 3600)
+        except Exception:
+            # vuelta atrás: IPs como estaban, limpiar el destino y arrancar en el origen
+            for old, new in new_ips:
+                new.vm_id, old.vm_id = None, vm.id
+            db.commit()
+            if imported:
+                try:
+                    agent_client.call(tgt, "DELETE", f"/vms/{vm.uuid}", timeout=300)
+                except agent_client.AgentError:
+                    log.exception("no se pudo limpiar el destino de la migración")
+            if ticket:
+                agent_client.call(src, "DELETE", f"/export/{ticket}")
+            if was_running:
+                try:
+                    agent_client.call(src, "POST", f"/vms/{vm.uuid}/start")
+                except agent_client.AgentError:
+                    log.exception("no se pudo volver a arrancar la VM en el origen")
+            vm.status = _vm_state(src, vm.uuid) if _vm_state(src, vm.uuid) in ("running", "stopped") else "error"
+            db.commit()
+            raise
+
+        # 4. éxito: la VM vive en el destino
+        vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
+        db.commit()  # sigue en "migrating" hasta terminar (no admitir otras acciones a medias)
+        try:
+            agent_client.call(src, "DELETE", f"/export/{ticket}")
+            agent_client.call(src, "DELETE", f"/vms/{vm.uuid}", timeout=300)  # disco y backups locales (ya copiados)
+        except agent_client.AgentError:
+            log.exception("no se pudo limpiar el origen tras migrar %s", vm.hostname)
+        note = f"migrada de {src.name} a {tgt.name}"
+        if new_ips:
+            note += " con IPs nuevas: " + ", ".join(n.address for _, n in new_ips)
+            if was_running:
+                try:  # configurar las IPs nuevas dentro de la VM (agente de QEMU)
+                    db.refresh(vm)
+                    do_apply_network()(db, vm)
+                    note += " (aplicadas)"
+                except Exception as e:  # noqa: BLE001
+                    note += f" (pendientes de aplicar: {str(e)[-120:]})"
+            else:
+                note += " (pendientes de aplicar al encenderla)"
+        vm.status = "running" if was_running else "stopped"
+        step(note)
     return fn
 
 
