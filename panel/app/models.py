@@ -81,6 +81,7 @@ class IPPool(Base):
     # bridge: la VM sale directamente a la red por el bridge del nodo
     # routed: sin bridge; el nodo enruta cada IP /32 a su VM (gateway de las VMs = 169.254.0.1)
     mode: Mapped[str] = mapped_column(String(10), default="bridge")
+    family: Mapped[int] = mapped_column(default=4)  # 4 | 6
     ips: Mapped[list["IPAddress"]] = relationship(back_populates="pool", cascade="all, delete-orphan")
 
 
@@ -130,6 +131,25 @@ class VM(Base):
     backups: Mapped[list["Backup"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
                                                    order_by="Backup.id.desc()")
     traffic: Mapped[list["TrafficDaily"]] = relationship(cascade="all, delete-orphan")
+    # IPs con las que se creó/reinstaló por última vez (lo que tiene configurado dentro);
+    # si difiere de las asignadas, el cambio se aplica al reinstalar. None = desconocido (VMs antiguas)
+    net_applied: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    @property
+    def ipv4(self) -> Optional["IPAddress"]:
+        return next((i for i in self.ips if i.pool.family == 4), None)
+
+    @property
+    def ipv6(self) -> Optional["IPAddress"]:
+        return next((i for i in self.ips if i.pool.family == 6), None)
+
+    @property
+    def primary_ip(self) -> Optional["IPAddress"]:
+        return self.ipv4 or self.ipv6
+
+    @property
+    def net_signature(self) -> str:
+        return ",".join(sorted(i.address for i in self.ips))
 
 
 class TrafficDaily(Base):

@@ -160,11 +160,11 @@ def warn_user(db, vm: VM, used: int, limit: int, action: str):
                    "suspend": "El servidor se ha suspendido hasta el día 1.",
                    "none": "Tu plan no aplica restricciones."}.get(action, "")
         notify.notify_user(db, vm.user, "traffic_100", f"Has superado el tráfico de {vm.hostname}",
-                           f"{detail}\n\n{applied}", dedup=f"{vm.id}:{month}", path=path,
+                           f"{detail}\n\n{applied}", dedup=f"{vm.uuid}:{month}", path=path,
                            cc_admins=action == "suspend")
     elif pct >= 80:
         notify.notify_user(db, vm.user, "traffic_80", f"{vm.hostname} ha usado el {pct:.0f} % de su tráfico",
-                           f"{detail}\n\nSi llega al 100 %, {consequence}.", dedup=f"{vm.id}:{month}", path=path)
+                           f"{detail}\n\nSi llega al 100 %, {consequence}.", dedup=f"{vm.uuid}:{month}", path=path)
 
 
 def run_once():

@@ -241,14 +241,16 @@ async function viewVM(id) {
       <div class="card" id="traffic"><h2>Tráfico</h2><div class="muted">Cargando…</div></div>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><h2>Información</h2><div class="kv">
-          <div>IP</div><div class="mono">${esc(vm.ips.join(", ") || "—")}</div>
-          <div>Gateway</div><div class="mono">${esc(vm.gateway || "—")}</div>
+          <div>IPv4</div><div class="mono">${esc(vm.ipv4 || "—")}${vm.gateway ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway)}</div>` : ""}</div>
+          <div>IPv6</div><div class="mono">${esc(vm.ipv6 || "—")}${vm.gateway6 ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway6)}</div>` : ""}
+            ${ME.is_admin ? `<div style="font-family:system-ui;margin-top:4px">${vm.ipv6 ? `<button class="btn sm" id="ip6-del">Quitar IPv6</button>` : `<button class="btn sm" id="ip6-add">Asignar IPv6</button>`}</div>` : ""}
+            ${vm.ips_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn);margin-top:4px">⚠ las IPs han cambiado: se aplican dentro de la VM al reinstalarla</div>` : ""}</div>
           <div>Sistema</div><div>${esc(vm.os || "—")}</div>
           <div>Plan</div><div>${esc(vm.plan || "—")}</div>
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
           <div>Usuario SSH</div><div class="mono">root</div>
-          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
+          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Modo de red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
         </div></div>
         <div class="card"><h2>Reinstalar sistema operativo</h2>
           <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
@@ -293,6 +295,9 @@ async function viewVM(id) {
       const s = $("#suspend"), u = $("#unsuspend");
       if (s) s.onclick = () => confirmBox("El servidor se apagará y el cliente no podrá usarlo.", async () => { vm = await api("POST", `/admin/vms/${id}/suspend`); render(); });
       if (u) u.onclick = async () => { vm = await api("POST", `/admin/vms/${id}/unsuspend`); render(); };
+      const a6 = $("#ip6-add"), d6 = $("#ip6-del");
+      if (a6) a6.onclick = async () => { try { vm = await api("POST", `/admin/vms/${id}/ipv6`); toast("IPv6 asignada: " + vm.ipv6); render(); } catch (e) { toast(e.message, true); } };
+      if (d6) d6.onclick = () => confirmBox(`Se liberará la IPv6 ${vm.ipv6}.`, async () => { vm = await api("DELETE", `/admin/vms/${id}/ipv6`); render(); });
       $("#delete").onclick = () => confirmBox(`Se eliminará ${vm.hostname} y su disco de forma permanente.`, async () => {
         await api("DELETE", `/admin/vms/${id}`); toast("Eliminación en curso"); location.hash = "#/admin/vms";
       });
@@ -505,7 +510,8 @@ async function viewAdminVMs() {
       { name: "node_id", label: "Nodo", int: true, options: [{ value: "", label: "Automático (más libre)" }, ...o.nodes.map((n) => ({ value: n.id, label: n.name }))] },
       { name: "password", label: "Contraseña root (vacío = generar)", type: "password" },
       { name: "ssh_key", label: "Clave SSH pública (opcional)", type: "textarea" },
-      { name: "assign_ip", label: "Asignar IP del pool", type: "checkbox", value: true },
+      { name: "assign_ip", label: "Asignar IPv4 del pool", type: "checkbox", value: true },
+      { name: "assign_ipv6", label: "Asignar también IPv6 (si hay pool IPv6 compatible)", type: "checkbox", value: true },
     ], null, async (d) => {
       const r = await api("POST", "/admin/vms", d);
       closeModal(); showSecret(`Contraseña root de ${r.vm.hostname}`, r.password); route();
@@ -603,10 +609,10 @@ async function viewIPs(openPool) {
   const nodeName = (id) => (id ? nodes.find((n) => n.id === id)?.name || id : "Todos");
   shell("/admin/ips", `<div class="row between"><h1>Pools de IP</h1><button class="btn primary" id="new">+ Añadir pool</button></div>
     <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Red</th><th>Uso</th><th>MAC virtuales</th><th></th></tr></thead><tbody>
-    ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td>${esc(nodeName(p.node_id))}</td><td>${p.mode === "routed" ? `${badge("stopped", "", "enrutado")}<div class="muted" style="font-size:12px">IPs /32 · gw ${esc(p.gateway)}</div>`
+    ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b> ${badge("stopped", "", "IPv" + p.family)}</td><td>${esc(nodeName(p.node_id))}</td><td>${p.mode === "routed" ? `${badge("stopped", "", "enrutado")}<div class="muted" style="font-size:12px">IPs /${p.prefix} · gw ${esc(p.gateway)}</div>`
         : `${badge("stopped", "", "bridge")}<div class="muted mono" style="font-size:12px">gw ${esc(p.gateway)}/${p.prefix}</div>`}</td>
       <td>${p.used} / ${p.total}<div class="bar"><i style="width:${p.total ? (p.used / p.total) * 100 : 0}%"></i></div></td>
-      <td>${p.mode === "routed" ? `<span class="muted">no necesarias</span>` : `${p.with_mac} / ${p.total} con MAC`} ${p.require_mac ? `<div>${badge("pending", "", "exige MAC")}</div>
+      <td>${p.mode === "routed" || p.family === 6 ? `<span class="muted">no necesarias</span>` : `${p.with_mac} / ${p.total} con MAC`} ${p.require_mac ? `<div>${badge("pending", "", "exige MAC")}</div>
         <div class="muted" style="font-size:12px">${p.free_usable} IPs libres asignables</div>` : ""}</td>
       <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-ips="${p.id}">Ver IPs</button>
         <button class="btn sm" data-edit="${p.id}">Editar</button> <button class="btn sm danger" data-del="${p.id}">Borrar</button></td></tr>`).join("")}
@@ -614,16 +620,18 @@ async function viewIPs(openPool) {
     <div class="card muted">Si tu proveedor bloquea las MAC desconocidas (Hetzner, OVH…), pide una <b>MAC virtual</b> para cada IP adicional,
       asígnala aquí y marca el pool como «exige MAC». Las VMs usarán la MAC de su IP. Para IPs sueltas (/32) indica prefijo 32 y el gateway del proveedor.
       <br><br>Alternativa sin MAC virtuales ni bridge: crea el pool en <b>modo enrutado</b>. El nodo responde por las IPs de sus VMs y las enruta;
-      el proveedor solo ve la MAC del servidor. Funciona con IPs adicionales sueltas y con subredes enrutadas al servidor.</div>`);
+      el proveedor solo ve la MAC del servidor. Funciona con IPs adicionales sueltas y con subredes enrutadas al servidor.
+      <br><br><b>IPv6:</b> crea un pool con un rango IPv6 (p. ej. de tu /64: 2001:db8:1::100 – 2001:db8:1::1ff) en el mismo modo que el de IPv4.
+      Cada VM recibe una dirección; en modo enrutado su gateway es fe80::1 y el nodo responde por ella (proxy NDP).</div>`);
   const nodeOpts = [{ value: "", label: "Todos los nodos" }, ...nodes.map((n) => ({ value: n.id, label: n.name }))];
   const commonFields = [
     { name: "name", label: "Nombre", required: true },
     { name: "node_id", label: "Nodo", int: true, options: nodeOpts },
     { name: "mode", label: "Modo de red", full: true, value: "bridge", options: [
       { value: "bridge", label: "Bridge (br0; MAC virtual si el proveedor la exige)" },
-      { value: "routed", label: "Enrutado (sin bridge ni MAC virtuales; solo IPv4)" }] },
-    { name: "gateway", label: "Gateway (en modo enrutado se ignora: 169.254.0.1)", placeholder: "203.0.113.1" },
-    { name: "prefix", label: "Prefijo (bridge; en enrutado siempre 32)", type: "number", value: 24 },
+      { value: "routed", label: "Enrutado (sin bridge ni MAC virtuales)" }] },
+    { name: "gateway", label: "Gateway (enrutado: se ignora)", placeholder: "203.0.113.1 · fe80::1" },
+    { name: "prefix", label: "Prefijo (vacío: 24 IPv4 / 64 IPv6)", type: "number", value: "" },
     { name: "dns", label: "DNS (separados por coma)", value: "1.1.1.1,8.8.8.8", full: true },
     { name: "require_mac", label: "El proveedor exige MAC virtuales: no asignar IPs sin MAC", type: "checkbox" },
   ];
@@ -648,7 +656,8 @@ async function viewIPs(openPool) {
       ${ips.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
         <td class="mono">${i.mac ? esc(i.mac) : `<span class="muted" style="font-family:system-ui">${p.require_mac ? "sin MAC — no se asignará" : "—"}</span>`}
           ${i.mac_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn)">⚠ la VM usa otra MAC hasta que se reinstale</div>` : ""}</td>
-        <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : `<span class="muted">libre</span>`}</td>
+        <td>${i.vm_id ? `<a href="#/vm/${i.vm_id}">${esc(i.vm)}</a>` : i.stale_on
+          ? `<span style="color:var(--warn)">en cuarentena: ${esc(i.stale_on)} aún la tiene configurada (hasta que se reinstale)</span>` : `<span class="muted">libre</span>`}</td>
         <td style="text-align:right"><button class="btn sm" data-mac="${i.id}">${i.mac ? "Cambiar MAC" : "Poner MAC"}</button></td></tr>`).join("")}
       </tbody></table></div></div>`;
     $("#iplist").scrollIntoView({ behavior: "smooth", block: "start" });

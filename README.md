@@ -206,8 +206,8 @@ Cada pool de IP tiene un **modo de red**:
 | Cómo sale la VM | Directamente a la red del proveedor, por `br0` | El nodo enruta su IP /32 hacia ella |
 | Necesita `br0` | Sí | No |
 | MAC virtuales | Si el proveedor las exige | No: fuera del nodo solo se ve la MAC del servidor |
-| IPs | IPv4 e IPv6, cualquier máscara | IPv4, cada VM con una /32 |
-| Gateway dentro de la VM | El del proveedor | `169.254.0.1` (on-link) |
+| IPs | IPv4 e IPv6, cualquier máscara | IPv4 /32 e IPv6 /128 por VM |
+| Gateway dentro de la VM | El del proveedor | `169.254.0.1` (on-link) y `fe80::1` |
 
 **Cómo funciona el modo enrutado:**
 - Cada VM tiene su propia interfaz en el nodo (`vr-xxxxxxxxxx`), sin bridge.
@@ -223,6 +223,31 @@ Cada pool de IP tiene un **modo de red**:
 - Un mismo nodo puede tener a la vez pools con bridge y pools enrutados.
 - Si la interfaz de salida no es la de la ruta por defecto, indícala con `VMAGENT_ROUTED_UPLINK` en
   `/etc/vmpanel/agent.env`.
+
+### IPv6
+
+Crea un pool con un rango IPv6, en el **mismo modo** que el pool IPv4. Por ejemplo, de tu /64:
+`2001:db8:1::100` – `2001:db8:1::1ff`. Al crear una VM se le asigna una IPv4 y, si hay un pool IPv6 compatible
+(mismo modo y nodo) con direcciones libres, también una IPv6. Desde la ficha de la VM se puede **asignar o
+quitar la IPv6** a VMs ya creadas. El panel marca el cambio como pendiente hasta que se reinstala la VM, porque
+la configuración de red de dentro se genera al instalarla.
+
+**IPv6 en modo enrutado:**
+- **En el nodo:** cada VM tiene `fe80::1` en su interfaz y una ruta `/128` hacia ella. Además el nodo responde
+  por ella al router del proveedor con **proxy NDP**. Esto hace falta en Hetzner u OVH, cuya /64 está «en el
+  enlace»; con una subred enrutada al servidor no estorba.
+- **Al apagar o borrar la VM** se quitan sus entradas de proxy NDP.
+- **`accept_ra=2`:** el agente lo pone en la interfaz de salida, para que el nodo no pierda su propia IPv6 si la
+  obtiene por anuncios del router. Con el reenvío IPv6 activado, Linux deja de aceptarlos.
+
+**Anti-suplantación:**
+- El filtro `clean-traffic` de libvirt descarta todo el tráfico IPv6. Por eso las VMs con IPv6 usan filtros
+  propios (`vmpanel-clean-traffic`, `vmpanel-clean-traffic-v6`), que el agente instala solo. Una VM solo puede
+  enviar desde su IPv6 o desde direcciones de enlace local (necesarias para NDP).
+- En modo enrutado lo refuerza además la cadena de firewall `VMPANEL-FWD`.
+
+**Cuarentena de IPs:** una IP que se quita de una VM no se asigna a otra hasta que la primera se reinstale o se
+borre. Así nunca hay dos VMs con la misma IP configurada. La lista de IPs del pool lo indica.
 
 No se puede cambiar el modo de un pool que tiene IPs asignadas. Para pasar VMs de un modo a otro, crea un pool
 nuevo y reinstálalas en él.
@@ -296,8 +321,8 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
 - [x] MAC virtual por IP (Hetzner, OVH…).
-- [x] Modo de red enrutado sin bridge (IPv4).
-- [ ] IPv6 en modo enrutado, y cambiar la MAC de una VM sin reinstalarla.
+- [x] Modo de red enrutado sin bridge (IPv4 e IPv6).
+- [ ] Aplicar cambios de IP o MAC sin reinstalar la VM (con el agente de QEMU dentro de la VM).
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

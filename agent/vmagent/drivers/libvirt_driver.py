@@ -10,7 +10,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import libvirt  # python3-libvirt
 
-from .. import config, routing
+from .. import config, nwfilters, routing
 from ..cloudinit import build_seed_iso
 from .base import DriverError, VMSpec, backup_path, check_snap_name, qemu_img, virtual_size
 
@@ -94,17 +94,14 @@ class LibvirtDriver:
     def _domain_xml(self, spec: VMSpec, disk: str, seed: str) -> str:
         bridge = spec.bridge or config.DEFAULT_BRIDGE
         routed = spec.network_mode == "routed"
-        if routed and not (spec.ip and spec.gateway):
+        if routed and not ((spec.ip and spec.gateway) or (spec.ip6 and spec.gateway6)):
             raise DriverError("el modo enrutado necesita una IP y el gateway de las VMs")
         bw = ""
         if spec.net_speed_mbps:
             kbytes = spec.net_speed_mbps * 125  # Mbit/s -> KB/s
             bw = f"<bandwidth><inbound average='{kbytes}'/><outbound average='{kbytes}'/></bandwidth>"
-        anti_spoof = ""
-        if spec.ip:
-            # nwfilter clean-traffic: impide falsificar IP/MAC/ARP desde la VM
-            anti_spoof = (f"<filterref filter='clean-traffic'>"
-                          f"<parameter name='IP' value={quoteattr(spec.ip)}/></filterref>")
+        # nwfilter: impide falsificar MAC/IP/ARP desde la VM (IPv6 incluida, ver nwfilters.py)
+        anti_spoof = nwfilters.filterref_xml(spec.ip, spec.ip6)
         cputune = ""
         if spec.cpu_percent:
             quota = int(100000 * spec.cpu_percent / 100)
@@ -122,7 +119,7 @@ class LibvirtDriver:
   <name>{_dom_name(spec.uuid)}</name>
   <uuid>{spec.uuid}</uuid>
   <title>{escape(spec.hostname)}</title>
-  {"<metadata>" + routing.metadata_xml(spec.ip, spec.gateway) + "</metadata>" if routed else ""}
+  {"<metadata>" + routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6) + "</metadata>" if routed else ""}
   <memory unit='MiB'>{spec.ram_mb}</memory>
   <currentMemory unit='MiB'>{spec.ram_mb}</currentMemory>
   <vcpu placement='static'>{spec.vcpus}</vcpu>
@@ -162,6 +159,8 @@ class LibvirtDriver:
         disk, seed = self._prepare_disks(spec)
         conn = self._conn()
         try:
+            if spec.ip6:
+                nwfilters.ensure(conn)
             dom = conn.defineXML(self._domain_xml(spec, disk, seed))
             dom.setAutostart(1)
             dom.create()
@@ -181,7 +180,7 @@ class LibvirtDriver:
         try:
             cfg = routing.routed_config(dom.XMLDesc(0))
             if cfg:
-                routing.apply(cfg["tap"], cfg["ip"], cfg["gateway"])
+                routing.apply(cfg["tap"], cfg["ip"], cfg["gateway"], cfg["ip6"], cfg["gateway6"])
         except Exception as e:  # noqa: BLE001 - el bucle de reconciliación lo reintentará
             log.warning("red enrutada: %s", e)
 

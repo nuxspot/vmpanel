@@ -71,6 +71,9 @@ class CreateVM(BaseModel):
     net_speed_mbps: int = 0
     cpu_percent: int = 0
     network_mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
+    ip6: Optional[str] = None
+    prefix6: int = Field(default=64, ge=1, le=128)
+    gateway6: Optional[str] = None
 
 
 def _run(fn, *a):

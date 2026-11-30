@@ -32,6 +32,18 @@ migrate()
 app = FastAPI(title="VMPanel", docs_url="/api/docs", redoc_url=None)
 
 
+def fix_pool_families():
+    """Pools IPv6 creados antes de existir la columna family (se migró con 4 por defecto)."""
+    db = SessionLocal()
+    try:
+        for p in db.scalars(select(IPPool).where(IPPool.family == 4)):
+            if p.ips and ":" in p.ips[0].address:
+                p.family = 6
+        db.commit()
+    finally:
+        db.close()
+
+
 def recover_interrupted():
     """Las tareas corren en hilos: si el panel se reinició a mitad, márcalas como fallidas."""
     db = SessionLocal()
@@ -54,6 +66,7 @@ STATIC = os.path.join(os.path.dirname(__file__), "static")
 BUSY = ("creating", "reinstalling", "deleting", "restoring")
 SNAP_BUSY = ("creating", "reverting", "deleting")
 BACKUP_BUSY = ("pending", "running", "restoring", "deleting")
+fix_pool_families()
 recover_interrupted()
 
 
@@ -72,11 +85,15 @@ def vm_out(vm: VM, admin=False):
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
          "plan": vm.plan.name if vm.plan else None, "os": vm.template.name if vm.template else None,
          "template_id": vm.template_id, "created_at": iso(vm.created_at),
-         "gateway": vm.ips[0].pool.gateway if vm.ips else None}
+         "ipv4": vm.ipv4.address if vm.ipv4 else None, "ipv6": vm.ipv6.address if vm.ipv6 else None,
+         "gateway": vm.ipv4.pool.gateway if vm.ipv4 else None,
+         "gateway6": vm.ipv6.pool.gateway if vm.ipv6 else None}
     if admin:
+        p4 = vm.ipv4
         d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac,
-                 mac_pending=bool(vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac),
-                 network_mode=vm.ips[0].pool.mode if vm.ips else "bridge")
+                 mac_pending=bool(p4 and p4.mac and p4.mac != vm.mac),
+                 network_mode=vm.primary_ip.pool.mode if vm.primary_ip else "bridge",
+                 ips_pending=vm.net_applied is not None and vm.net_applied != vm.net_signature)
     return d
 
 
@@ -248,9 +265,9 @@ def vm_reinstall(vm_id: int, body: VMReinstall, user: User = Depends(current_use
     if not tpl or not tpl.enabled:
         raise HTTPException(400, "plantilla no disponible")
     password = body.password or secrets.token_urlsafe(12)
-    if vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac:
-        ensure_mac_not_live(db, vm.ips[0].mac, vm.id)
-        vm.mac = vm.ips[0].mac  # se aplica la MAC virtual asignada a su IP después de crearla
+    if vm.ipv4 and vm.ipv4.mac and vm.ipv4.mac != vm.mac:
+        ensure_mac_not_live(db, vm.ipv4.mac, vm.id)
+        vm.mac = vm.ipv4.mac  # se aplica la MAC virtual asignada a su IP después de crearla
     vm.template_id, vm.status = tpl.id, "reinstalling"
     db.commit()
     t = new_task(db, vm, user, "reinstall")
@@ -646,7 +663,7 @@ def list_pools(db: Session = Depends(get_db)):
     out = []
     for p in db.scalars(select(IPPool)):
         used = sum(1 for i in p.ips if i.vm_id)
-        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns", "require_mac", "mode")
+        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns", "require_mac", "mode", "family")
                    | {"total": len(p.ips), "used": used, "with_mac": sum(1 for i in p.ips if i.mac),
                       "free_usable": sum(1 for i in p.ips if not i.vm_id and (i.mac or not p.require_mac))})
     return out
@@ -655,7 +672,7 @@ def list_pools(db: Session = Depends(get_db)):
 @app.put("/api/admin/ippools/{pool_id}", dependencies=admin)
 def update_pool(pool_id: int, body: IPPoolUpdate, db: Session = Depends(get_db)):
     p = get_or_404(db, IPPool, pool_id)
-    normalize_pool(body)
+    normalize_pool(body, p.family)
     if body.mode != p.mode and any(i.vm_id for i in p.ips):
         raise HTTPException(409, "no se puede cambiar el modo de red de un pool con IPs asignadas; "
                                  "crea otro pool y reinstala las VMs en él")
@@ -744,36 +761,42 @@ def _valid_ip(s: str) -> bool:
 ROUTED_GATEWAY = "169.254.0.1"  # IP que el nodo pone en la tap de cada VM enrutada
 
 
-def normalize_pool(body):
-    """En modo enrutado cada IP es /32 y el gateway es fijo; en bridge el gateway es obligatorio."""
+ROUTED_GATEWAY6 = "fe80::1"  # ídem en IPv6 (enlace local)
+
+
+def normalize_pool(body, family: int):
+    """Enrutado: /32 o /128 y gateway fijo del nodo. Bridge: gateway obligatorio y de la misma familia."""
     if body.mode == "routed":
-        body.gateway = body.gateway or ROUTED_GATEWAY
-        body.prefix = 32
+        body.gateway = body.gateway or (ROUTED_GATEWAY if family == 4 else ROUTED_GATEWAY6)
+        body.prefix = 32 if family == 4 else 128
         body.require_mac = False  # la MAC de la VM nunca sale del nodo
+    if family == 6:
+        body.require_mac = False  # la MAC la decide la IPv4 de la VM
+    body.prefix = body.prefix or (24 if family == 4 else 64)
+    if family == 4 and body.prefix > 32:
+        raise HTTPException(400, "prefijo IPv4 inválido (máx. 32)")
     if not body.gateway:
         raise HTTPException(400, "falta el gateway")
     try:
         gw = ipaddress.ip_address(body.gateway)
     except ValueError:
         raise HTTPException(400, "gateway inválido")
-    if body.mode == "routed" and gw.version != 4:
-        raise HTTPException(400, "el modo enrutado es solo IPv4")
+    if gw.version != family:
+        raise HTTPException(400, f"el gateway debe ser IPv{family}, como las IPs del pool")
 
 
 @app.post("/api/admin/ippools", dependencies=admin)
 def create_pool(body: IPPoolIn, db: Session = Depends(get_db)):
-    normalize_pool(body)
     try:
         first, last = ipaddress.ip_address(body.first_ip), ipaddress.ip_address(body.last_ip)
     except ValueError:
         raise HTTPException(400, "IP inválida")
-    if body.mode == "routed" and first.version != 4:
-        raise HTTPException(400, "el modo enrutado es solo IPv4")
+    normalize_pool(body, first.version)
     if first.version != last.version or int(last) < int(first) or int(last) - int(first) > 65535:
         raise HTTPException(400, "rango inválido (máx. 65536 IPs)")
     if body.node_id and not db.get(Node, body.node_id):
         raise HTTPException(400, "nodo inexistente")
-    pool = IPPool(**body.model_dump(exclude={"first_ip", "last_ip"}))
+    pool = IPPool(**body.model_dump(exclude={"first_ip", "last_ip"}), family=first.version)
     db.add(pool)
     db.flush()
     existing = set(db.scalars(select(IPAddress.address)))
@@ -789,7 +812,8 @@ def create_pool(body: IPPoolIn, db: Session = Depends(get_db)):
 def pool_ips(pool_id: int, db: Session = Depends(get_db)):
     p = get_or_404(db, IPPool, pool_id)
     vms = {v.id: v for v in db.scalars(select(VM).where(VM.id.in_([i.vm_id for i in p.ips if i.vm_id])))}
-    return [ip_row(i, vms) for i in p.ips]
+    stale = stale_addresses(db)
+    return [ip_row(i, vms) | {"stale_on": stale.get(i.address) if not i.vm_id else None} for i in p.ips]
 
 
 @app.delete("/api/admin/ippools/{pool_id}", dependencies=admin)
@@ -871,17 +895,34 @@ def pick_node(db, plan: Plan) -> Node:
     raise HTTPException(409, "no hay nodos en línea con recursos libres")
 
 
-def allocate_ip(db, node: Node) -> IPAddress:
-    q = (select(IPAddress).join(IPPool).where(IPAddress.vm_id.is_(None))
+def stale_addresses(db) -> dict[str, str]:
+    """IPs liberadas que una VM aún tiene configurada dentro (hasta que se reinstale): {ip: hostname}.
+    No se reasignan, o habría dos VMs con la misma IP."""
+    out = {}
+    for vm in db.scalars(select(VM).where(VM.net_applied.is_not(None), VM.net_applied != "")):
+        assigned = {i.address for i in vm.ips}
+        for a in vm.net_applied.split(","):
+            if a and a not in assigned:
+                out[a] = vm.hostname
+    return out
+
+
+def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None) -> IPAddress:
+    q = (select(IPAddress).join(IPPool).where(IPAddress.vm_id.is_(None), IPPool.family == family)
          .where((IPPool.node_id == node.id) | IPPool.node_id.is_(None))
          .where(~IPPool.require_mac | IPAddress.mac.is_not(None))  # pools con MAC virtual: solo IPs con MAC
-         .order_by(IPPool.node_id.is_(None), IPAddress.id).limit(1))
+         .order_by(IPPool.node_id.is_(None), IPAddress.id))
+    if mode:
+        q = q.where(IPPool.mode == mode)  # la tarjeta de la VM es o bridge o enrutada, no ambas
     if engine.dialect.name != "sqlite":
         q = q.with_for_update(skip_locked=True)
-    ip = db.scalar(q)
+    stale = stale_addresses(db)
+    ip = next((c for c in db.scalars(q.limit(None)) if c.address not in stale), None)
     if not ip:
-        raise HTTPException(409, f"no quedan IPs libres para el nodo {node.name} "
-                                 "(en pools que exigen MAC virtual solo cuentan las IPs con MAC)")
+        raise HTTPException(409, f"no quedan IPv{family} libres para el nodo {node.name}"
+                                 + (f" en pools en modo {mode}" if mode else "") + " "
+                                 "(no cuentan las IPs sin MAC en pools que la exigen, ni las que están en cuarentena porque "
+                                 "otra VM aún las tiene configuradas hasta que se reinstale)")
     return ip
 
 
@@ -906,11 +947,43 @@ def admin_create_vm(body: VMCreate, me: User = Depends(admin_user), db: Session 
     db.flush()
     if ip:
         ip.vm_id = vm.id
+    if body.assign_ipv6:
+        try:
+            allocate_ip(db, node, 6, ip.pool.mode if ip else None).vm_id = vm.id
+        except HTTPException:
+            pass  # sin pool IPv6 compatible: la VM se crea solo con IPv4
     db.commit()
     password = body.password or secrets.token_urlsafe(12)
     t = new_task(db, vm, me, "create")
     tasks.start(t.id, vm.id, tasks.do_create(password, body.ssh_key))
     return {"vm": vm_out(db.get(VM, vm.id), True), "task_id": t.id, "password": password}
+
+
+@app.post("/api/admin/vms/{vm_id}/ipv6")
+def admin_add_ipv6(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Asigna una IPv6 (mismo modo de red que su IPv4). Dentro de la VM se aplica al reinstalarla."""
+    vm = get_or_404(db, VM, vm_id)
+    if vm.ipv6:
+        raise HTTPException(409, f"la VM ya tiene la IPv6 {vm.ipv6.address}")
+    ip = allocate_ip(db, vm.node, 6, vm.ipv4.pool.mode if vm.ipv4 else None)
+    ip.vm_id = vm.id
+    new_task(db, vm, me, "ipv6-add").message = ip.address
+    db.commit()
+    db.refresh(vm)
+    return vm_out(vm, True)
+
+
+@app.delete("/api/admin/vms/{vm_id}/ipv6")
+def admin_remove_ipv6(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    vm = get_or_404(db, VM, vm_id)
+    if not vm.ipv6:
+        raise HTTPException(404, "la VM no tiene IPv6")
+    addr = vm.ipv6.address
+    vm.ipv6.vm_id = None
+    new_task(db, vm, me, "ipv6-remove").message = addr
+    db.commit()
+    db.expire(vm)
+    return vm_out(db.get(VM, vm.id), True)
 
 
 @app.delete("/api/admin/vms/{vm_id}")

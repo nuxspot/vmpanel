@@ -26,11 +26,18 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
             "disk_gb": vm.disk_gb, "template": vm.template.filename, "mac": vm.mac,
             "bridge": vm.node.bridge, "net_speed_mbps": effective_speed(vm),
             "cpu_percent": vm.cpu_percent, "password": password, "ssh_key": ssh_key or None}
-    if vm.ips:
-        ip = vm.ips[0]
-        spec.update(ip=ip.address, prefix=ip.pool.prefix, gateway=ip.pool.gateway,
-                    dns=[d.strip() for d in ip.pool.dns.split(",") if d.strip()],
-                    network_mode=ip.pool.mode)
+    dns = []
+    for ip in (vm.ipv4, vm.ipv6):
+        if ip:
+            dns += [d.strip() for d in ip.pool.dns.split(",") if d.strip() and d.strip() not in dns]
+    if vm.ipv4:
+        p = vm.ipv4.pool
+        spec.update(ip=vm.ipv4.address, prefix=p.prefix, gateway=p.gateway)
+    if vm.ipv6:
+        p = vm.ipv6.pool
+        spec.update(ip6=vm.ipv6.address, prefix6=p.prefix, gateway6=p.gateway)
+    if vm.primary_ip:
+        spec.update(dns=dns, network_mode=vm.primary_ip.pool.mode)
     return spec
 
 
@@ -72,17 +79,19 @@ def start(task_id: int, vm_id: int, fn, on_fail=None):
 # ---- operaciones ----
 def do_create(password, ssh_key):
     def fn(db, vm: VM):
+        sig = vm.net_signature
         agent_client.call(vm.node, "POST", "/vms", build_spec(vm, password, ssh_key), timeout=900)
-        vm.status = "running"
+        vm.status, vm.net_applied = "running", sig
         db.commit()
     return fn
 
 
 def do_reinstall(password, ssh_key):
     def fn(db, vm: VM):
+        sig = vm.net_signature
         agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/reinstall",
                           build_spec(vm, password, ssh_key), timeout=900)
-        vm.status = "running"
+        vm.status, vm.net_applied = "running", sig
         vm.snapshots.clear()  # el disco nuevo no tiene los snapshots anteriores
         db.commit()
     return fn

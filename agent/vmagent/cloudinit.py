@@ -43,18 +43,36 @@ def build_user_data(spec: VMSpec) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _route(ip: str, prefix: int, gateway: str) -> dict:
+    route = {"to": "default", "via": gateway}
+    gw = ipaddress.ip_address(gateway)
+    # IPs failover/adicionales (Hetzner, OVH...) suelen ser /32 o /128 con el gateway fuera de la subred;
+    # un gateway link-local (fe80::1) no lo necesita
+    # (en IPv6 un gateway fe80::... siempre está en el enlace; en IPv4 169.254.0.1 sí necesita on-link)
+    if not (gw.version == 6 and gw.is_link_local) and gw not in ipaddress.ip_interface(f"{ip}/{prefix}").network:
+        route["on-link"] = True
+    return route
+
+
 def build_network_config(spec: VMSpec) -> str:
-    if not spec.ip:
+    if not spec.ip and not spec.ip6:
         eth = {"dhcp4": True}
     else:
-        eth = {"dhcp4": False, "addresses": [f"{spec.ip}/{spec.prefix}"],
-               "nameservers": {"addresses": spec.dns}}
-        if spec.gateway:
-            route = {"to": "default", "via": spec.gateway}
-            # IPs failover/adicionales (Hetzner, OVH...) suelen ser /32 con el gateway fuera de la subred
-            if ipaddress.ip_address(spec.gateway) not in ipaddress.ip_interface(f"{spec.ip}/{spec.prefix}").network:
-                route["on-link"] = True
-            eth["routes"] = [route]
+        addresses, routes = [], []
+        if spec.ip:
+            addresses.append(f"{spec.ip}/{spec.prefix}")
+            if spec.gateway:
+                routes.append(_route(spec.ip, spec.prefix, spec.gateway))
+        if spec.ip6:
+            addresses.append(f"{spec.ip6}/{spec.prefix6}")
+            if spec.gateway6:
+                routes.append(_route(spec.ip6, spec.prefix6, spec.gateway6))
+        # IPs fijas asignadas por el panel: sin DHCP (en modo enrutado no hay servidor y el arranque esperaría)
+        eth = {"dhcp4": False, "addresses": addresses, "nameservers": {"addresses": spec.dns}}
+        if spec.ip6:
+            eth["accept-ra"] = False  # IPv6 fija: sin direcciones extra por SLAAC
+        if routes:
+            eth["routes"] = routes
     eth["match"] = {"macaddress": spec.mac}
     eth["set-name"] = "eth0"
     return json.dumps({"version": 2, "ethernets": {"eth0": eth}}, indent=2) + "\n"

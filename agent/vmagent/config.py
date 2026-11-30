@@ -11,6 +11,7 @@ TRAFFIC_FILE = os.environ.get("VMAGENT_TRAFFIC_FILE", "/var/lib/vmpanel/traffic.
 TRAFFIC_INTERVAL = int(os.environ.get("VMAGENT_TRAFFIC_INTERVAL", "60"))
 # modo enrutado: interfaz de salida donde activar proxy ARP (vacío = la de la ruta por defecto)
 ROUTED_UPLINK = os.environ.get("VMAGENT_ROUTED_UPLINK", "")
+ROUTED_STATE = os.environ.get("VMAGENT_ROUTED_STATE", "/var/lib/vmpanel/routed-state.json")
 ROUTED_INTERVAL = int(os.environ.get("VMAGENT_ROUTED_INTERVAL", "10"))
 DEFAULT_BRIDGE = os.environ.get("VMAGENT_BRIDGE", "br0")
 VNC_LISTEN = "127.0.0.1"  # nunca exponer VNC directamente: se accede vía proxy websocket

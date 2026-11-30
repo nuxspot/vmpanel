@@ -54,7 +54,7 @@ class IPPoolIn(BaseModel):
     node_id: Optional[int] = None
     mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
     gateway: Optional[str] = None  # en modo enrutado no hace falta (169.254.0.1)
-    prefix: int = Field(default=24, ge=8, le=32)
+    prefix: Optional[int] = Field(default=None, ge=8, le=128)  # por defecto 24 (IPv4) o 64 (IPv6)
     dns: str = "1.1.1.1,8.8.8.8"
     first_ip: str
     last_ip: str
@@ -66,7 +66,7 @@ class IPPoolUpdate(BaseModel):
     node_id: Optional[int] = None
     mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
     gateway: Optional[str] = None
-    prefix: int = Field(default=24, ge=8, le=32)
+    prefix: Optional[int] = Field(default=None, ge=8, le=128)
     dns: str = "1.1.1.1,8.8.8.8"
     require_mac: bool = False
 
@@ -93,6 +93,7 @@ class VMCreate(BaseModel):
     template_id: int
     node_id: Optional[int] = None   # None = elegir automáticamente
     assign_ip: bool = True
+    assign_ipv6: bool = True  # si hay un pool IPv6 compatible con IPs libres
     password: Optional[str] = Field(default=None, min_length=8)
     ssh_key: Optional[str] = None
 
