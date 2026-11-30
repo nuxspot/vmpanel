@@ -94,8 +94,13 @@ systemctl restart vmpanel-panel
 
 if [ -n "$DOMAIN" ]; then
   echo "==> Obteniendo certificado Let's Encrypt para $DOMAIN"
-  certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --redirect ${EMAIL:+-m "$EMAIL"} \
-    ${EMAIL:---register-unsafely-without-email}
+  CERTBOT_ARGS=(--nginx -d "$DOMAIN" --non-interactive --agree-tos --redirect --keep-until-expiring)
+  if [ -n "$EMAIL" ]; then
+    CERTBOT_ARGS+=(-m "$EMAIL")
+  else
+    CERTBOT_ARGS+=(--register-unsafely-without-email)
+  fi
+  certbot "${CERTBOT_ARGS[@]}"
 fi
 
 echo
@@ -106,4 +111,8 @@ sudo -u vmpanel env $(grep -v '^#' /etc/vmpanel/panel.env | xargs) \
   /opt/vmpanel/panel/venv/bin/python cli.py create-admin "$ADMIN_EMAIL"
 
 echo
-echo "Panel listo en: ${DOMAIN:+https://$DOMAIN}${DOMAIN:-http://$(hostname -I | awk '{print $1}')}"
+if [ -n "$DOMAIN" ]; then
+  echo "Panel listo en: https://$DOMAIN"
+else
+  echo "Panel listo en: http://$(hostname -I | awk '{print $1}')"
+fi
