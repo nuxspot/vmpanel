@@ -27,6 +27,8 @@ traffic = TrafficCounter(driver)
 @app.on_event("startup")
 def _start_traffic():
     traffic.start(config.TRAFFIC_INTERVAL)
+    if hasattr(driver, "start_routing"):
+        driver.start_routing()
 
 
 def flush_traffic(uuid):
@@ -68,6 +70,7 @@ class CreateVM(BaseModel):
     bridge: Optional[str] = None
     net_speed_mbps: int = 0
     cpu_percent: int = 0
+    network_mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
 
 
 def _run(fn, *a):

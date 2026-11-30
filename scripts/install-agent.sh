@@ -55,7 +55,7 @@ echo "==> Instalando paquetes (KVM, libvirt, cloud-init tools)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-clients \
-  python3-libvirt python3-venv cloud-image-utils cpu-checker openssl
+  python3-libvirt python3-venv cloud-image-utils cpu-checker openssl iptables iproute2
 systemctl enable --now libvirtd
 
 # ---------- 3. ¿Funciona KVM de verdad? ----------
@@ -133,8 +133,9 @@ fi
 
 if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   echo
-  echo "AVISO: el bridge '$BRIDGE' no existe. Las VMs lo necesitan para tener IP pública. Créalo con:"
+  echo "AVISO: el bridge '$BRIDGE' no existe. Solo lo necesitan los pools de IP en modo «bridge». Créalo con:"
   echo "       sudo ./scripts/create-bridge.sh          (copia tu red actual y se deshace solo si algo falla)"
+  echo "       o usa pools en modo «enrutado», que no necesitan bridge ni MAC virtuales."
 fi
 
 source /etc/vmpanel/agent.env

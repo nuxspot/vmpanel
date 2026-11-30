@@ -78,6 +78,9 @@ class IPPool(Base):
     dns: Mapped[str] = mapped_column(String(255), default="1.1.1.1,8.8.8.8")
     # el proveedor exige MAC virtuales (Hetzner, OVH...): no asignar IPs que no tengan MAC
     require_mac: Mapped[bool] = mapped_column(default=False)
+    # bridge: la VM sale directamente a la red por el bridge del nodo
+    # routed: sin bridge; el nodo enruta cada IP /32 a su VM (gateway de las VMs = 169.254.0.1)
+    mode: Mapped[str] = mapped_column(String(10), default="bridge")
     ips: Mapped[list["IPAddress"]] = relationship(back_populates="pool", cascade="all, delete-orphan")
 
 

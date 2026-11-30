@@ -52,7 +52,8 @@ class TemplateIn(BaseModel):
 class IPPoolIn(BaseModel):
     name: str
     node_id: Optional[int] = None
-    gateway: str
+    mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
+    gateway: Optional[str] = None  # en modo enrutado no hace falta (169.254.0.1)
     prefix: int = Field(default=24, ge=8, le=32)
     dns: str = "1.1.1.1,8.8.8.8"
     first_ip: str
@@ -63,7 +64,8 @@ class IPPoolIn(BaseModel):
 class IPPoolUpdate(BaseModel):
     name: str
     node_id: Optional[int] = None
-    gateway: str
+    mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
+    gateway: Optional[str] = None
     prefix: int = Field(default=24, ge=8, le=32)
     dns: str = "1.1.1.1,8.8.8.8"
     require_mac: bool = False

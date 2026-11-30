@@ -39,7 +39,9 @@ class MockDriver:
         with _lock:
             d = self._load()
             d[spec.uuid] = {"state": "running", "ram_mb": spec.ram_mb, "disk_gb": spec.disk_gb,
-                            "vcpus": spec.vcpus, "net_speed_mbps": spec.net_speed_mbps}
+                            "vcpus": spec.vcpus, "net_speed_mbps": spec.net_speed_mbps,
+                            "net": {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix,
+                                    "gateway": spec.gateway, "mac": spec.mac}}
             self._save(d)
 
     def reinstall(self, spec: VMSpec):

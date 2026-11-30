@@ -1,4 +1,5 @@
 """Driver KVM vía libvirt. Discos qcow2 en STORAGE_DIR, plantillas cloud en TEMPLATE_DIR."""
+import logging
 import os
 import re
 import shutil
@@ -9,7 +10,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import libvirt  # python3-libvirt
 
-from .. import config
+from .. import config, routing
 from ..cloudinit import build_seed_iso
 from .base import DriverError, VMSpec, backup_path, check_snap_name, qemu_img, virtual_size
 
@@ -19,6 +20,7 @@ STATE_NAMES = {
     libvirt.VIR_DOMAIN_SHUTDOWN: "stopping", libvirt.VIR_DOMAIN_SHUTOFF: "stopped",
     libvirt.VIR_DOMAIN_CRASHED: "crashed", libvirt.VIR_DOMAIN_PMSUSPENDED: "suspended",
 }
+log = logging.getLogger("vmagent.libvirt")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -91,6 +93,9 @@ class LibvirtDriver:
 
     def _domain_xml(self, spec: VMSpec, disk: str, seed: str) -> str:
         bridge = spec.bridge or config.DEFAULT_BRIDGE
+        routed = spec.network_mode == "routed"
+        if routed and not (spec.ip and spec.gateway):
+            raise DriverError("el modo enrutado necesita una IP y el gateway de las VMs")
         bw = ""
         if spec.net_speed_mbps:
             kbytes = spec.net_speed_mbps * 125  # Mbit/s -> KB/s
@@ -104,11 +109,20 @@ class LibvirtDriver:
         if spec.cpu_percent:
             quota = int(100000 * spec.cpu_percent / 100)
             cputune = f"<cputune><period>100000</period><quota>{quota}</quota></cputune>"
+        if routed:
+            # tap propia sin bridge; libvirt la crea y la borra con la VM (managed)
+            nic = (f"<interface type='ethernet'><mac address={quoteattr(spec.mac)}/>"
+                   f"<target dev='{routing.tap_name(spec.uuid)}' managed='yes'/><model type='virtio'/>"
+                   f"{bw}{anti_spoof}</interface>")
+        else:
+            nic = (f"<interface type='bridge'><mac address={quoteattr(spec.mac)}/>"
+                   f"<source bridge={quoteattr(bridge)}/><model type='virtio'/>{bw}{anti_spoof}</interface>")
         return f"""
 <domain type='kvm'>
   <name>{_dom_name(spec.uuid)}</name>
   <uuid>{spec.uuid}</uuid>
   <title>{escape(spec.hostname)}</title>
+  {"<metadata>" + routing.metadata_xml(spec.ip, spec.gateway) + "</metadata>" if routed else ""}
   <memory unit='MiB'>{spec.ram_mb}</memory>
   <currentMemory unit='MiB'>{spec.ram_mb}</currentMemory>
   <vcpu placement='static'>{spec.vcpus}</vcpu>
@@ -130,12 +144,7 @@ class LibvirtDriver:
       <source file={quoteattr(seed)}/>
       <target dev='sda' bus='sata'/><readonly/>
     </disk>
-    <interface type='bridge'>
-      <mac address={quoteattr(spec.mac)}/>
-      <source bridge={quoteattr(bridge)}/>
-      <model type='virtio'/>
-      {bw}{anti_spoof}
-    </interface>
+    {nic}
     <serial type='pty'><target port='0'/></serial>
     <console type='pty'><target type='serial' port='0'/></console>
     <channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
@@ -156,6 +165,7 @@ class LibvirtDriver:
             dom = conn.defineXML(self._domain_xml(spec, disk, seed))
             dom.setAutostart(1)
             dom.create()
+            self._after_start(dom)
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
         finally:
@@ -165,6 +175,21 @@ class LibvirtDriver:
         self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
 
+    # ---------- red enrutada ----------
+    def _after_start(self, dom):
+        """Tras encender una VM: si es enrutada, configurar su tap (gateway y ruta /32) al momento."""
+        try:
+            cfg = routing.routed_config(dom.XMLDesc(0))
+            if cfg:
+                routing.apply(cfg["tap"], cfg["ip"], cfg["gateway"])
+        except Exception as e:  # noqa: BLE001 - el bucle de reconciliación lo reintentará
+            log.warning("red enrutada: %s", e)
+
+    def start_routing(self):
+        import threading
+        threading.Thread(target=routing.loop, args=(self._conn, config.ROUTED_INTERVAL),
+                         daemon=True, name="routing").start()
+
     def action(self, uuid: str, action: str):
         conn = self._conn()
         try:
@@ -173,6 +198,7 @@ class LibvirtDriver:
             if action == "start":
                 if not running:
                     dom.create()
+                    self._after_start(dom)
             elif action == "stop":  # apagado forzado
                 if running:
                     dom.destroy()
@@ -181,9 +207,10 @@ class LibvirtDriver:
                     dom.shutdown()
             elif action == "reboot":
                 if running:
-                    dom.reset(0)
+                    dom.reset(0)  # la tap se conserva
                 else:
                     dom.create()
+                    self._after_start(dom)
             else:
                 raise DriverError("acción desconocida")
         except libvirt.libvirtError as e:
@@ -294,6 +321,7 @@ class LibvirtDriver:
             if dom.isActive() and state == "shutoff":
                 dom.destroy()  # snapshot tomado en frío: apagar antes de volver a él
             dom.revertToSnapshot(snap, libvirt.VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING)
+            self._after_start(dom)
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
         finally:
@@ -384,6 +412,7 @@ class LibvirtDriver:
                 if os.path.exists(part):
                     os.remove(part)
             dom.create()
+            self._after_start(dom)
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
         finally:

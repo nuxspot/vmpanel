@@ -78,6 +78,9 @@ Al terminar, muestra la **URL**, el **token** y el **certificado TLS** del nodo.
 
 #### Bridge de red (`scripts/create-bridge.sh`)
 
+Solo hace falta para los pools de IP en modo **bridge**. Si vas a usar solo pools **enrutados**, puedes omitir
+`CREATE_BRIDGE=1`: ver «Modo de red enrutado» más abajo.
+
 Se puede ejecutar solo (`sudo ./scripts/create-bridge.sh`) o desde el instalador con `CREATE_BRIDGE=1`.
 `DRY_RUN=1` muestra lo que haría sin tocar nada.
 
@@ -194,6 +197,36 @@ Al crear una VM, su tarjeta de red usa la MAC de su IP. En pools sin MAC se usa 
 marca como pendiente. El panel no deja que dos VMs encendidas compartan MAC: si intercambias MACs entre dos
 VMs, apaga una antes de reinstalar la otra.
 
+## Modo de red enrutado (sin bridge)
+
+Cada pool de IP tiene un **modo de red**:
+
+| | Bridge | Enrutado |
+|---|---|---|
+| Cómo sale la VM | Directamente a la red del proveedor, por `br0` | El nodo enruta su IP /32 hacia ella |
+| Necesita `br0` | Sí | No |
+| MAC virtuales | Si el proveedor las exige | No: fuera del nodo solo se ve la MAC del servidor |
+| IPs | IPv4 e IPv6, cualquier máscara | IPv4, cada VM con una /32 |
+| Gateway dentro de la VM | El del proveedor | `169.254.0.1` (on-link) |
+
+**Cómo funciona el modo enrutado:**
+- Cada VM tiene su propia interfaz en el nodo (`vr-xxxxxxxxxx`), sin bridge.
+- En esa interfaz, el agente pone la IP `169.254.0.1`, que es el gateway de las VMs, y añade una ruta
+  `IP_DE_LA_VM/32` hacia ella.
+- En la interfaz de salida del nodo activa el reenvío de paquetes y el **proxy ARP**: el nodo responde al router
+  del proveedor por las IPs de sus VMs. Así funciona tanto con **IPs adicionales sueltas** (Hetzner y
+  similares) como con **subredes enrutadas** al servidor.
+- Si el nodo tiene un firewall que bloquea el reenvío (ufw lo hace por defecto), el agente añade reglas que
+  permiten el tráfico de las interfaces de las VMs.
+- La configuración de red va guardada en la propia definición de la VM, y el agente la vuelve a aplicar al
+  arrancarla y cada 10 segundos. Sobrevive a reinicios del nodo y de libvirt, y a un `ufw reload`.
+- Un mismo nodo puede tener a la vez pools con bridge y pools enrutados.
+- Si la interfaz de salida no es la de la ruta por defecto, indícala con `VMAGENT_ROUTED_UPLINK` en
+  `/etc/vmpanel/agent.env`.
+
+No se puede cambiar el modo de un pool que tiene IPs asignadas. Para pasar VMs de un modo a otro, crea un pool
+nuevo y reinstálalas en él.
+
 ## Contador de tráfico mensual
 
 - **Cómo se mide.** Cada minuto el agente lee los contadores de la interfaz de red de cada VM en el host. Los acumula
@@ -246,6 +279,8 @@ La documentación de la API está en `/api/docs`.
 | `VMAGENT_BACKUP_DIR` | `/var/lib/vmpanel/backups` | Destino de los backups (mejor en otro disco o en un NFS) |
 | `VMAGENT_TRAFFIC_FILE` | `/var/lib/vmpanel/traffic.json` | Totales de tráfico acumulados por VM |
 | `VMAGENT_TRAFFIC_INTERVAL` | `60` | Segundos entre lecturas de los contadores de red |
+| `VMAGENT_ROUTED_UPLINK` | (ruta por defecto) | Interfaz de salida para el modo enrutado (proxy ARP) |
+| `VMAGENT_ROUTED_INTERVAL` | `10` | Segundos entre reconciliaciones de la red enrutada |
 
 ## Limitaciones actuales y siguientes pasos
 
@@ -261,7 +296,8 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
 - [x] MAC virtual por IP (Hetzner, OVH…).
-- [ ] Modo de red enrutado sin bridge, y cambiar la MAC de una VM sin reinstalarla.
+- [x] Modo de red enrutado sin bridge (IPv4).
+- [ ] IPv6 en modo enrutado, y cambiar la MAC de una VM sin reinstalarla.
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [ ] Redimensionar planes (upgrade/downgrade) y migración entre nodos.
 - [ ] Montaje de ISOs propias y modo rescate.

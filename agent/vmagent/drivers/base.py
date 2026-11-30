@@ -30,6 +30,7 @@ class VMSpec:
     bridge: Optional[str] = None
     net_speed_mbps: int = 0  # 0 = sin límite
     cpu_percent: int = 0     # 0 = sin límite (100 = 1 núcleo completo por vCPU)
+    network_mode: str = "bridge"  # bridge | routed (sin bridge: ver routing.py)
 
 
 class DriverError(Exception):

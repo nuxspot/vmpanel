@@ -248,7 +248,7 @@ async function viewVM(id) {
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
           <div>Usuario SSH</div><div class="mono">root</div>
-          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
+          ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual: se aplicará al reinstalar</div>` : ""}</div>` : ""}
         </div></div>
         <div class="card"><h2>Reinstalar sistema operativo</h2>
           <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
@@ -602,22 +602,28 @@ async function viewIPs(openPool) {
   const [pools, nodes] = await Promise.all([api("GET", "/admin/ippools"), api("GET", "/admin/nodes")]);
   const nodeName = (id) => (id ? nodes.find((n) => n.id === id)?.name || id : "Todos");
   shell("/admin/ips", `<div class="row between"><h1>Pools de IP</h1><button class="btn primary" id="new">+ Añadir pool</button></div>
-    <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Gateway</th><th>Uso</th><th>MAC virtuales</th><th></th></tr></thead><tbody>
-    ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td>${esc(nodeName(p.node_id))}</td><td class="mono">${esc(p.gateway)}/${p.prefix}</td>
+    <div class="card">${pools.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Nodo</th><th>Red</th><th>Uso</th><th>MAC virtuales</th><th></th></tr></thead><tbody>
+    ${pools.map((p) => `<tr><td><b>${esc(p.name)}</b></td><td>${esc(nodeName(p.node_id))}</td><td>${p.mode === "routed" ? `${badge("stopped", "", "enrutado")}<div class="muted" style="font-size:12px">IPs /32 · gw ${esc(p.gateway)}</div>`
+        : `${badge("stopped", "", "bridge")}<div class="muted mono" style="font-size:12px">gw ${esc(p.gateway)}/${p.prefix}</div>`}</td>
       <td>${p.used} / ${p.total}<div class="bar"><i style="width:${p.total ? (p.used / p.total) * 100 : 0}%"></i></div></td>
-      <td>${p.with_mac} / ${p.total} con MAC ${p.require_mac ? `<div>${badge("pending", "", "exige MAC")}</div>
+      <td>${p.mode === "routed" ? `<span class="muted">no necesarias</span>` : `${p.with_mac} / ${p.total} con MAC`} ${p.require_mac ? `<div>${badge("pending", "", "exige MAC")}</div>
         <div class="muted" style="font-size:12px">${p.free_usable} IPs libres asignables</div>` : ""}</td>
       <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-ips="${p.id}">Ver IPs</button>
         <button class="btn sm" data-edit="${p.id}">Editar</button> <button class="btn sm danger" data-del="${p.id}">Borrar</button></td></tr>`).join("")}
     </tbody></table></div>` : `<div class="empty">Sin pools.</div>`}</div><div id="iplist"></div>
     <div class="card muted">Si tu proveedor bloquea las MAC desconocidas (Hetzner, OVH…), pide una <b>MAC virtual</b> para cada IP adicional,
-      asígnala aquí y marca el pool como «exige MAC». Las VMs usarán la MAC de su IP. Para IPs sueltas (/32) indica prefijo 32 y el gateway del proveedor.</div>`);
+      asígnala aquí y marca el pool como «exige MAC». Las VMs usarán la MAC de su IP. Para IPs sueltas (/32) indica prefijo 32 y el gateway del proveedor.
+      <br><br>Alternativa sin MAC virtuales ni bridge: crea el pool en <b>modo enrutado</b>. El nodo responde por las IPs de sus VMs y las enruta;
+      el proveedor solo ve la MAC del servidor. Funciona con IPs adicionales sueltas y con subredes enrutadas al servidor.</div>`);
   const nodeOpts = [{ value: "", label: "Todos los nodos" }, ...nodes.map((n) => ({ value: n.id, label: n.name }))];
   const commonFields = [
     { name: "name", label: "Nombre", required: true },
     { name: "node_id", label: "Nodo", int: true, options: nodeOpts },
-    { name: "gateway", label: "Gateway", required: true, placeholder: "203.0.113.1" },
-    { name: "prefix", label: "Prefijo (máscara; 32 para IPs sueltas)", type: "number", value: 24 },
+    { name: "mode", label: "Modo de red", full: true, value: "bridge", options: [
+      { value: "bridge", label: "Bridge (br0; MAC virtual si el proveedor la exige)" },
+      { value: "routed", label: "Enrutado (sin bridge ni MAC virtuales; solo IPv4)" }] },
+    { name: "gateway", label: "Gateway (en modo enrutado se ignora: 169.254.0.1)", placeholder: "203.0.113.1" },
+    { name: "prefix", label: "Prefijo (bridge; en enrutado siempre 32)", type: "number", value: 24 },
     { name: "dns", label: "DNS (separados por coma)", value: "1.1.1.1,8.8.8.8", full: true },
     { name: "require_mac", label: "El proveedor exige MAC virtuales: no asignar IPs sin MAC", type: "checkbox" },
   ];

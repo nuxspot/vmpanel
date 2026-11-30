@@ -75,7 +75,8 @@ def vm_out(vm: VM, admin=False):
          "gateway": vm.ips[0].pool.gateway if vm.ips else None}
     if admin:
         d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac,
-                 mac_pending=bool(vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac))
+                 mac_pending=bool(vm.ips and vm.ips[0].mac and vm.ips[0].mac != vm.mac),
+                 network_mode=vm.ips[0].pool.mode if vm.ips else "bridge")
     return d
 
 
@@ -645,7 +646,7 @@ def list_pools(db: Session = Depends(get_db)):
     out = []
     for p in db.scalars(select(IPPool)):
         used = sum(1 for i in p.ips if i.vm_id)
-        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns", "require_mac")
+        out.append(row(p, "id", "name", "node_id", "gateway", "prefix", "dns", "require_mac", "mode")
                    | {"total": len(p.ips), "used": used, "with_mac": sum(1 for i in p.ips if i.mac),
                       "free_usable": sum(1 for i in p.ips if not i.vm_id and (i.mac or not p.require_mac))})
     return out
@@ -654,10 +655,10 @@ def list_pools(db: Session = Depends(get_db)):
 @app.put("/api/admin/ippools/{pool_id}", dependencies=admin)
 def update_pool(pool_id: int, body: IPPoolUpdate, db: Session = Depends(get_db)):
     p = get_or_404(db, IPPool, pool_id)
-    try:
-        ipaddress.ip_address(body.gateway)
-    except ValueError:
-        raise HTTPException(400, "gateway inválido")
+    normalize_pool(body)
+    if body.mode != p.mode and any(i.vm_id for i in p.ips):
+        raise HTTPException(409, "no se puede cambiar el modo de red de un pool con IPs asignadas; "
+                                 "crea otro pool y reinstala las VMs en él")
     if body.node_id and not db.get(Node, body.node_id):
         raise HTTPException(400, "nodo inexistente")
     for k, v in body.model_dump().items():
@@ -740,13 +741,34 @@ def _valid_ip(s: str) -> bool:
         return False
 
 
+ROUTED_GATEWAY = "169.254.0.1"  # IP que el nodo pone en la tap de cada VM enrutada
+
+
+def normalize_pool(body):
+    """En modo enrutado cada IP es /32 y el gateway es fijo; en bridge el gateway es obligatorio."""
+    if body.mode == "routed":
+        body.gateway = body.gateway or ROUTED_GATEWAY
+        body.prefix = 32
+        body.require_mac = False  # la MAC de la VM nunca sale del nodo
+    if not body.gateway:
+        raise HTTPException(400, "falta el gateway")
+    try:
+        gw = ipaddress.ip_address(body.gateway)
+    except ValueError:
+        raise HTTPException(400, "gateway inválido")
+    if body.mode == "routed" and gw.version != 4:
+        raise HTTPException(400, "el modo enrutado es solo IPv4")
+
+
 @app.post("/api/admin/ippools", dependencies=admin)
 def create_pool(body: IPPoolIn, db: Session = Depends(get_db)):
+    normalize_pool(body)
     try:
         first, last = ipaddress.ip_address(body.first_ip), ipaddress.ip_address(body.last_ip)
-        ipaddress.ip_address(body.gateway)
     except ValueError:
         raise HTTPException(400, "IP inválida")
+    if body.mode == "routed" and first.version != 4:
+        raise HTTPException(400, "el modo enrutado es solo IPv4")
     if first.version != last.version or int(last) < int(first) or int(last) - int(first) > 65535:
         raise HTTPException(400, "rango inválido (máx. 65536 IPs)")
     if body.node_id and not db.get(Node, body.node_id):

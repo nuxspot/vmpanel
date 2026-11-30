@@ -29,7 +29,8 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
     if vm.ips:
         ip = vm.ips[0]
         spec.update(ip=ip.address, prefix=ip.pool.prefix, gateway=ip.pool.gateway,
-                    dns=[d.strip() for d in ip.pool.dns.split(",") if d.strip()])
+                    dns=[d.strip() for d in ip.pool.dns.split(",") if d.strip()],
+                    network_mode=ip.pool.mode)
     return spec
 
 
