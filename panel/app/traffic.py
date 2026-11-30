@@ -12,7 +12,7 @@ from .db import SessionLocal
 from .models import VM, Node, Task, TrafficDaily
 
 log = logging.getLogger("vmpanel.traffic")
-BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating")
+BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing")
 GB = 1024 ** 3
 
 

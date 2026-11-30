@@ -143,6 +143,8 @@ class SettingsIn(BaseModel):
     notify_traffic_100: bool = True
     notify_backup_failed: bool = True
     notify_node_offline: bool = True
+    rescue_template: str = Field(default="", pattern=r"^[0-9]*$")
+    rescue_template_alt: str = Field(default="", pattern=r"^[0-9]*$")
 
 
 class TestEmail(BaseModel):
@@ -151,6 +153,24 @@ class TestEmail(BaseModel):
 
 class NotifyPrefs(BaseModel):
     notify_email: bool
+
+
+class IsoIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    url: str = Field(pattern=r"^https?://\S+$")
+    sha256: str = Field(default="", pattern=r"^([0-9a-fA-F]{64})?$")
+    public: bool = True
+
+
+class MountIso(BaseModel):
+    iso_id: Optional[int] = None  # None = expulsar
+    boot: bool = False
+    restart: bool = True
+
+
+class RescueIn(BaseModel):
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    ssh_key: Optional[str] = None
 
 
 class VMResize(BaseModel):

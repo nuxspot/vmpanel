@@ -59,14 +59,14 @@ def run(task_id: int, vm_id: int, fn, on_fail=None):
     db = SessionLocal()
     try:
         _set_task(db, task_id, "running")
-        vm = db.get(VM, vm_id)
+        vm = db.get(VM, vm_id) if vm_id else None
         fn(db, vm)
         _set_task(db, task_id, "done")
     except Exception as e:  # noqa: BLE001 - se registra cualquier fallo del nodo
         log.exception("tarea %s falló", task_id)
         db.rollback()
-        vm = db.get(VM, vm_id)
-        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating"):
+        vm = db.get(VM, vm_id) if vm_id else None
+        if vm and vm.status in ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing"):
             vm.status = "error"
         if on_fail:
             on_fail(db, e)

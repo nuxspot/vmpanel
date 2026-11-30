@@ -450,6 +450,93 @@ async def storage_test(body: StorageSpec):
     return await run_in_threadpool(_run, remote.test, body)
 
 
+# ---------------- ISOs ----------------
+class IsoDownloadIn(BaseModel):
+    filename: str = Field(pattern=r"^[A-Za-z0-9._-]+\.(iso|ISO)$")
+    url: str = Field(pattern=r"^https?://")
+    sha256: Optional[str] = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+
+
+@app.get("/isos", dependencies=[Depends(auth)])
+async def list_isos():
+    return await run_in_threadpool(_run, driver.list_isos)
+
+
+@app.post("/isos/download", dependencies=[Depends(auth)])
+async def download_iso(body: IsoDownloadIn):
+    """Descarga una ISO a ISO_DIR (con verificación SHA-256 opcional)."""
+    def job():
+        import hashlib
+
+        import httpx
+
+        os.makedirs(config.ISO_DIR, mode=0o755, exist_ok=True)
+        dest = os.path.join(config.ISO_DIR, body.filename)
+        part, h = dest + ".part", hashlib.sha256()
+        try:
+            with httpx.stream("GET", body.url, follow_redirects=True, timeout=httpx.Timeout(60, read=600)) as r:
+                if r.status_code != 200:
+                    raise DriverError(f"la descarga respondió {r.status_code}")
+                with open(part, "wb") as f:
+                    for chunk in r.iter_bytes(1024 * 1024):
+                        f.write(chunk)
+                        h.update(chunk)
+            if body.sha256 and h.hexdigest() != body.sha256.lower():
+                raise DriverError(f"SHA-256 no coincide: {h.hexdigest()}")
+            os.replace(part, dest)
+        except httpx.HTTPError as e:
+            raise DriverError(f"no se pudo descargar la ISO: {e}")
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+        return {"size": os.path.getsize(dest), "sha256": h.hexdigest()}
+    return {"job_id": start_job(f"iso:{body.filename}", job)}
+
+
+@app.delete("/isos/{filename}", dependencies=[Depends(auth)])
+async def delete_iso(filename: str):
+    await run_in_threadpool(_run, driver.delete_iso, filename)
+    return {"ok": True}
+
+
+class MountIsoIn(BaseModel):
+    filename: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9._-]+\.(iso|ISO)$")  # None = expulsar
+    boot: bool = False      # arrancar desde la ISO
+    restart: bool = False   # reiniciar ya si hace falta para arrancar desde ella
+
+
+@app.post("/vms/{uuid}/iso", dependencies=[Depends(auth)])
+async def mount_iso(uuid: str, body: MountIsoIn):
+    return await run_in_threadpool(_locked, valid_uuid(uuid), driver.mount_iso, uuid, body.filename, body.boot,
+                                   body.restart)
+
+
+# ---------------- modo rescate ----------------
+class RescueIn(BaseModel):
+    template: str
+    password: str = Field(min_length=8, max_length=128)
+    ssh_key: Optional[str] = None
+    network: NetworkIn
+
+
+@app.post("/vms/{uuid}/rescue", dependencies=[Depends(auth)])
+async def enter_rescue(uuid: str, body: RescueIn):
+    valid_uuid(uuid)
+    spec = VMSpec(uuid=uuid, hostname="rescue", vcpus=1, ram_mb=256, disk_gb=1, template=body.template,
+                  password=body.password, ssh_key=body.ssh_key, **body.network.model_dump())
+    return {"job_id": start_job(uuid, driver.enter_rescue, uuid, spec, body.template)}
+
+
+@app.delete("/vms/{uuid}/rescue", dependencies=[Depends(auth)])
+async def exit_rescue(uuid: str):
+    return {"job_id": start_job(valid_uuid(uuid), driver.exit_rescue, uuid)}
+
+
+@app.get("/vms/{uuid}/rescue", dependencies=[Depends(auth)])
+async def rescue_status(uuid: str):
+    return {"rescue": await run_in_threadpool(_run, driver.in_rescue, valid_uuid(uuid))}
+
+
 @app.post("/vms/{uuid}/{action}", dependencies=[Depends(auth)])
 async def vm_action(uuid: str, action: str):
     valid_uuid(uuid)

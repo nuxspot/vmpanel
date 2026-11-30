@@ -28,6 +28,7 @@ en el navegador.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
 - Backups automáticos diarios por plan con rotación, y vista global de backups y espacio ocupado.
 - Cambio de plan (subir o bajar) y migración de VMs entre nodos.
+- Biblioteca de ISOs (descarga en los nodos con SHA-256), públicas o solo para administradores.
 - Backups remotos en S3 (Amazon, Backblaze B2, Wasabi, Cloudflare R2, MinIO…) o SFTP, asignados por plan.
 - Avisos por email: tráfico al 80 % y al 100 %, backups fallidos y nodos caídos o recuperados.
 - Contador de tráfico mensual con límite por plan: reduce la velocidad o suspende al superarlo, y lo
@@ -42,6 +43,8 @@ en el navegador.
 - **Backups**: copias completas comprimidas, creadas a mano o automáticamente, y restauración con un clic.
 - **Tráfico**: consumo del mes con gráfico diario, historial de 6 meses y avisos al 80 % y al 100 %.
 - **Cambio de la contraseña de root sin reinstalar** (con el agente de QEMU).
+- **ISOs**: montar una ISO y arrancar desde ella para instalar un sistema propio por la consola VNC.
+- **Modo rescate**: sistema limpio con la misma IP y acceso SSH, con el disco del cliente en `/dev/vdb`.
 - **Avisos por email**, que cada cliente puede desactivar en «Mi cuenta».
 - Cambio de contraseña de la cuenta.
 
@@ -286,6 +289,31 @@ En la ficha de la VM (administración):
 
 **Si algo falla**, se limpia el destino, se devuelven las IPs y la VM vuelve a arrancar en el origen.
 
+## ISOs y modo rescate
+
+**ISOs.** En **Admin → ISOs** se añaden por URL, con SHA-256 opcional (recomendado):
+- **Descarga:** cada nodo la descarga en `/var/lib/vmpanel/isos/`. «Descargar donde falte» la lleva a los nodos
+  añadidos después.
+- **Visibilidad:** las ISOs públicas las ven los clientes; las privadas, solo los administradores. Cada VM solo
+  ofrece las ISOs que ya están en su nodo.
+- **Montar:** en la ficha de la VM. La ISO se monta en caliente en un segundo lector de CD, que traen las VMs
+  nuevas; en las antiguas se añade al reiniciar.
+- **«Arrancar desde la ISO»:** reinicia la VM con la ISO como primer dispositivo de arranque. Después se instala
+  o se trabaja por la **consola VNC**. Al expulsar la ISO, el siguiente arranque vuelve a ser desde el disco.
+
+**Modo rescate.** Lo puede activar el propio cliente desde su VM:
+1. **Configuración previa:** en **Ajustes → Modo rescate** elige una plantilla (por ejemplo Debian 12) y una
+   **alternativa de otra distribución** (por ejemplo Ubuntu). Si la VM se creó con la misma plantilla que el
+   rescate, se usa la alternativa. Dos discos de la misma imagen comparten el UUID del sistema de archivos y el
+   rescate podría arrancar el disco del cliente.
+2. **Al entrar:** la VM se apaga y arranca un sistema limpio, creado como capa sobre la plantilla (instantáneo,
+   10 GB), con **la misma IP, una contraseña root nueva** y la clave SSH opcional.
+3. **El disco del cliente** queda conectado **sin modificar** como `/dev/vdb`: `mount /dev/vdb1 /mnt`.
+4. **Mientras dura:** se bloquean snapshots, backups (también los automáticos), reinstalación, cambio de plan,
+   migración y montaje de ISOs. Encender, apagar y la consola siguen disponibles.
+5. **«Salir del modo rescate»:** restaura la definición original, borra el sistema de rescate y arranca desde el
+   disco del cliente.
+
 ## Agente de QEMU: cambios sin reinstalar
 
 Las VMs nuevas instalan `qemu-guest-agent` en el primer arranque, mediante cloud-init. En Alma y Rocky también
@@ -389,7 +417,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
 - [x] Cambiar de plan (subir/bajar) y migración en frío entre nodos.
 - [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
-- [ ] Montaje de ISOs propias y modo rescate.
+- [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.
 - [ ] 2FA, API keys para clientes, módulo de WHMCS y registro de auditoría.
 - [ ] Gráficas históricas (guardar las estadísticas en series temporales).
 - [ ] Contenedores LXC además de KVM.

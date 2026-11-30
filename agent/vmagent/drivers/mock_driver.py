@@ -272,3 +272,53 @@ class MockDriver:
                                     "mac": spec.mac, "ip6": spec.ip6, "prefix6": spec.prefix6 if spec.ip6 else None,
                                     "gateway6": spec.gateway6}}
             self._save(d)
+
+    # ---- ISOs y rescate simulados (las ISOs son archivos reales en ISO_DIR) ----
+    def list_isos(self):
+        os.makedirs(config.ISO_DIR, exist_ok=True)
+        return [{"filename": f, "size": os.path.getsize(os.path.join(config.ISO_DIR, f))}
+                for f in sorted(os.listdir(config.ISO_DIR)) if f.lower().endswith(".iso")]
+
+    def delete_iso(self, filename):
+        p = os.path.join(config.ISO_DIR, filename)
+        if os.path.exists(p):
+            os.remove(p)
+
+    def mount_iso(self, uuid, filename, boot, restart):
+        if filename and not os.path.isfile(os.path.join(config.ISO_DIR, filename)):
+            raise DriverError(f"la ISO {filename} no está en este nodo")
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            boot_changed = bool(filename and boot) != v.get("boot_iso", False)
+            v["iso"], v["boot_iso"] = filename, bool(filename and boot)
+            self._save(d)
+        need = v["state"] == "running" and bool(filename) and boot_changed and boot
+        return {"live": v["state"] == "running", "restarted": need and restart, "pending_restart": need and not restart}
+
+    def in_rescue(self, uuid):
+        return bool(self._vm(self._load(), uuid).get("rescue"))
+
+    def enter_rescue(self, uuid, spec, template):
+        if template not in self.list_templates():
+            raise DriverError(f"plantilla no encontrada en el nodo: {template}")
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            if v.get("rescue"):
+                raise DriverError("la VM ya está en modo rescate")
+            v["rescue"] = {"template": template, "hostname": spec.hostname}
+            v["state"] = "running"
+            self._save(d)
+        time.sleep(1)
+
+    def exit_rescue(self, uuid):
+        with _lock:
+            d = self._load()
+            v = self._vm(d, uuid)
+            if not v.get("rescue"):
+                raise DriverError("la VM no está en modo rescate")
+            v.pop("rescue")
+            v["state"] = "running"
+            self._save(d)
+        time.sleep(1)

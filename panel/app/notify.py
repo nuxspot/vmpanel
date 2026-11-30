@@ -24,6 +24,8 @@ DEFAULTS = {
     "admin_emails": "",       # separados por coma; vacío = todos los administradores
     "notify_traffic_80": "true", "notify_traffic_100": "true",
     "notify_backup_failed": "true", "notify_node_offline": "true",
+    # modo rescate: plantilla (id) y alternativa para VMs creadas con esa misma plantilla
+    "rescue_template": "", "rescue_template_alt": "",
 }
 SECRET_KEYS = {"smtp_password"}
 EVENTS = {

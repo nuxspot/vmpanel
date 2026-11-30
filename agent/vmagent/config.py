@@ -5,6 +5,7 @@ DRIVER = os.environ.get("VMAGENT_DRIVER", "libvirt")  # libvirt | mock
 LIBVIRT_URI = os.environ.get("VMAGENT_LIBVIRT_URI", "qemu:///system")
 STORAGE_DIR = os.environ.get("VMAGENT_STORAGE_DIR", "/var/lib/vmpanel/disks")
 TEMPLATE_DIR = os.environ.get("VMAGENT_TEMPLATE_DIR", "/var/lib/vmpanel/templates")
+ISO_DIR = os.environ.get("VMAGENT_ISO_DIR", "/var/lib/vmpanel/isos")
 # backups: puedes montar aquí un NFS o un disco externo
 BACKUP_DIR = os.environ.get("VMAGENT_BACKUP_DIR", "/var/lib/vmpanel/backups")
 TRAFFIC_FILE = os.environ.get("VMAGENT_TRAFFIC_FILE", "/var/lib/vmpanel/traffic.json")

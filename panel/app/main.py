@@ -20,9 +20,9 @@ from sqlalchemy.orm import Session
 
 from . import agent_client, config, notify, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
-from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, Node, OSTemplate, Plan, Snapshot,
-                     Task, TrafficDaily, User)
-from .schemas import (ChangePassword, IPMacIn, RootPassword, VMMigrate, VMResize, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
+from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, IsoImage, Node, OSTemplate, Plan,
+                     Snapshot, Task, TrafficDaily, User)
+from .schemas import (ChangePassword, IPMacIn, IsoIn, MountIso, RescueIn, RootPassword, VMMigrate, VMResize, IPPoolIn, IPPoolUpdate, Login, MacImport, NodeIn, NotifyPrefs, PlanIn, SettingsIn, SnapshotCreate,
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from .security import (COOKIE, admin_user, current_user, hash_password, make_session,
                        user_from_token, verify_password)
@@ -63,7 +63,7 @@ def recover_interrupted():
     finally:
         db.close()
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating")
+BUSY = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing")
 SNAP_BUSY = ("creating", "reverting", "deleting")
 BACKUP_BUSY = ("pending", "running", "restoring", "deleting")
 fix_pool_families()
@@ -87,7 +87,9 @@ def vm_out(vm: VM, admin=False):
          "template_id": vm.template_id, "created_at": iso(vm.created_at),
          "ipv4": vm.ipv4.address if vm.ipv4 else None, "ipv6": vm.ipv6.address if vm.ipv6 else None,
          "gateway": vm.ipv4.pool.gateway if vm.ipv4 else None,
-         "gateway6": vm.ipv6.pool.gateway if vm.ipv6 else None}
+         "gateway6": vm.ipv6.pool.gateway if vm.ipv6 else None,
+         "iso": {"id": vm.iso.id, "name": vm.iso.name} if vm.iso else None, "boot_iso": vm.boot_iso,
+         "rescue": vm.rescue}
     if admin:
         p4 = vm.ipv4
         d.update(node=vm.node.name, node_id=vm.node_id, user=vm.user.email, user_id=vm.user_id, mac=vm.mac,
@@ -209,6 +211,11 @@ def lock_reason(vm: VM) -> str | None:
     return None
 
 
+def ensure_not_rescue(vm: VM):
+    if vm.rescue:
+        raise HTTPException(409, "la VM está en modo rescate: sal del modo rescate primero")
+
+
 def ensure_operable(vm: VM, user: User):
     reason = lock_reason(vm)
     if reason:
@@ -261,6 +268,7 @@ def vm_reinstall(vm_id: int, body: VMReinstall, user: User = Depends(current_use
                  db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     tpl = db.get(OSTemplate, body.template_id)
     if not tpl or not tpl.enabled:
         raise HTTPException(400, "plantilla no disponible")
@@ -317,6 +325,7 @@ def create_snapshot(vm_id: int, body: SnapshotCreate, user: User = Depends(curre
                     db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     used = sum(1 for s in vm.snapshots if s.status != "failed")
     if not user.is_admin and used >= plan_limit(vm, "max_snapshots"):
         raise HTTPException(409, f"límite de snapshots alcanzado ({plan_limit(vm, 'max_snapshots')}); borra uno antes")
@@ -343,6 +352,7 @@ def own_snapshot(db, vm_id, snap_id, user):
 def revert_snapshot(vm_id: int, snap_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm, snap = own_snapshot(db, vm_id, snap_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     if snap.status != "ready":
         raise HTTPException(409, "el snapshot no está listo")
     snap.status, vm.status = "reverting", "restoring"
@@ -390,6 +400,7 @@ def queue_backup(db, vm: VM, user: User | None, kind: str) -> tuple[Backup, Task
 def create_backup(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     used = sum(1 for b in vm.backups if b.kind == "manual" and b.status != "failed")
     if not user.is_admin and used >= plan_limit(vm, "max_backups"):
         raise HTTPException(409, f"límite de backups manuales alcanzado ({plan_limit(vm, 'max_backups')}); borra uno antes")
@@ -410,6 +421,7 @@ def own_backup(db, vm_id, backup_id, user):
 def restore_backup(vm_id: int, backup_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm, b = own_backup(db, vm_id, backup_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     if b.status != "ready":
         raise HTTPException(409, "el backup no está listo")
     b.status, vm.status = "restoring", "restoring"
@@ -449,6 +461,7 @@ def vm_root_password(vm_id: int, body: RootPassword, user: User = Depends(curren
     """Cambia la contraseña de root sin reinstalar (agente de QEMU)."""
     vm = own_vm(db, vm_id, user)
     ensure_operable(vm, user)
+    ensure_not_rescue(vm)
     if vm.status != "running":
         raise HTTPException(409, "la VM tiene que estar encendida")
     password = body.password or secrets.token_urlsafe(12)
@@ -459,6 +472,210 @@ def vm_root_password(vm_id: int, body: RootPassword, user: User = Depends(curren
     new_task(db, vm, user, "root-password").status = "done"
     db.commit()
     return {"password": password}
+
+
+# ---- ISOs ----
+def iso_filename(db, name: str, url: str) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", url.rstrip("/").rsplit("/", 1)[-1].split("?")[0]).strip("-.") or "imagen"
+    if not base.lower().endswith(".iso"):
+        base += ".iso"
+    fn, n = base, 2
+    while db.scalar(select(IsoImage).where(IsoImage.filename == fn)):
+        fn, n = f"{base[:-4]}-{n}.iso", n + 1
+    return fn
+
+
+def iso_out(i: IsoImage, nodes: dict | None = None) -> dict:
+    d = {"id": i.id, "name": i.name, "filename": i.filename, "public": i.public, "url": i.url, "sha256": i.sha256}
+    if nodes is not None:
+        d["nodes"] = nodes
+    return d
+
+
+def _download_iso_on(db, iso: IsoImage, node: Node, user: User | None):
+    t = Task(user_id=user.id if user else None, action="iso-download", message=f"{iso.filename} → {node.name}")
+    db.add(t)
+    db.commit()
+
+    def fn(db2, _vm):
+        n = db2.get(Node, node.id)
+        body = {"filename": iso.filename, "url": iso.url}
+        if iso.sha256:
+            body["sha256"] = iso.sha256
+        job = agent_client.call(n, "POST", "/isos/download", body)["job_id"]
+        res = agent_client.wait_job(n, job, timeout=6 * 3600)
+        tk = db2.get(Task, t.id)
+        tk.message = f"{iso.filename} → {n.name} ({res.get('size', 0) // 1024**2} MB)"
+        db2.commit()
+    tasks.start(t.id, None, fn)
+
+
+@app.get("/api/admin/isos", dependencies=[Depends(admin_user)])
+def admin_isos(db: Session = Depends(get_db)):
+    present = {}
+    for n in db.scalars(select(Node).where(Node.enabled)):
+        try:
+            present[n.name] = {f["filename"]: f["size"] for f in agent_client.call(n, "GET", "/isos", timeout=10)}
+        except agent_client.AgentError:
+            present[n.name] = None  # nodo sin respuesta
+    out = []
+    for i in db.scalars(select(IsoImage).order_by(IsoImage.name)):
+        out.append(iso_out(i, {node: (None if files is None else files.get(i.filename)) for node, files in present.items()}))
+    return out
+
+
+@app.post("/api/admin/isos")
+def admin_add_iso(body: IsoIn, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    iso = IsoImage(name=body.name, url=body.url, sha256=body.sha256.lower(), public=body.public,
+                   filename=iso_filename(db, body.name, body.url))
+    db.add(iso)
+    db.commit()
+    for n in db.scalars(select(Node).where(Node.enabled)):
+        _download_iso_on(db, iso, n, me)
+    return iso_out(iso)
+
+
+@app.post("/api/admin/isos/{iso_id}/sync")
+def admin_sync_iso(iso_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Descarga la ISO en los nodos que no la tienen."""
+    iso = get_or_404(db, IsoImage, iso_id)
+    started = []
+    for n in db.scalars(select(Node).where(Node.enabled)):
+        try:
+            have = {f["filename"] for f in agent_client.call(n, "GET", "/isos", timeout=10)}
+        except agent_client.AgentError:
+            continue
+        if iso.filename not in have:
+            _download_iso_on(db, iso, n, me)
+            started.append(n.name)
+    return {"started": started}
+
+
+@app.put("/api/admin/isos/{iso_id}")
+def admin_update_iso(iso_id: int, body: IsoIn, db: Session = Depends(get_db), me: User = Depends(admin_user)):
+    iso = get_or_404(db, IsoImage, iso_id)
+    iso.name, iso.public = body.name, body.public  # la URL/archivo no cambian: para eso, otra ISO
+    db.commit()
+    return iso_out(iso)
+
+
+@app.delete("/api/admin/isos/{iso_id}", dependencies=[Depends(admin_user)])
+def admin_delete_iso(iso_id: int, db: Session = Depends(get_db)):
+    iso = get_or_404(db, IsoImage, iso_id)
+    users = [v.hostname for v in db.scalars(select(VM).where(VM.iso_id == iso.id))]
+    if users:
+        raise HTTPException(409, f"la ISO está montada en: {', '.join(users)}")
+    for n in db.scalars(select(Node).where(Node.enabled)):
+        try:
+            agent_client.call(n, "DELETE", f"/isos/{iso.filename}", timeout=30)
+        except agent_client.AgentError:
+            pass
+    db.delete(iso)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/isos")
+def list_isos(vm_id: int | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """ISOs visibles; con vm_id, solo las que están ya descargadas en el nodo de esa VM."""
+    q = select(IsoImage).order_by(IsoImage.name)
+    if not user.is_admin:
+        q = q.where(IsoImage.public)
+    isos = list(db.scalars(q))
+    if vm_id is not None:
+        vm = own_vm(db, vm_id, user)
+        try:
+            present = {f["filename"] for f in agent_client.call(vm.node, "GET", "/isos", timeout=10)}
+        except agent_client.AgentError:
+            present = set()
+        isos = [i for i in isos if i.filename in present]
+    return [{"id": i.id, "name": i.name} for i in isos]
+
+
+@app.post("/api/vms/{vm_id}/iso")
+def vm_mount_iso(vm_id: int, body: MountIso, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    ensure_operable(vm, user)
+    ensure_not_rescue(vm)  # al salir del rescate se restaura la definición original de la VM
+    iso = None
+    if body.iso_id is not None:
+        iso = db.get(IsoImage, body.iso_id)
+        if not iso or (not iso.public and not user.is_admin):
+            raise HTTPException(404, "ISO no encontrada")
+    payload = {"filename": iso.filename if iso else None, "boot": bool(iso and body.boot), "restart": body.restart}
+    try:
+        res = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/iso", payload, timeout=180)
+    except agent_client.AgentError as e:
+        raise HTTPException(502, str(e).split(": ", 1)[-1])
+    vm.iso_id, vm.boot_iso = (iso.id if iso else None), payload["boot"]
+    if res.get("restarted"):
+        vm.status = "running"
+    t = new_task(db, vm, user, "iso-mount" if iso else "iso-eject")
+    t.status, t.message = "done", (iso.name if iso else "")
+    db.commit()
+    return {**res, "vm": vm_out(vm, user.is_admin)}
+
+
+# ---- modo rescate ----
+def rescue_template(db, vm: VM) -> OSTemplate:
+    """Plantilla de rescate distinta de la de la VM: si fuera la misma, los dos discos tendrían el mismo UUID
+    de sistema de archivos y el rescate podría arrancar (o montar como raíz) el disco del cliente."""
+    s = notify.get_settings(db)
+    main_t = db.get(OSTemplate, int(s["rescue_template"])) if s["rescue_template"] else None
+    alt_t = db.get(OSTemplate, int(s["rescue_template_alt"])) if s["rescue_template_alt"] else None
+    for t in (main_t, alt_t):
+        if t and t.id != vm.template_id:
+            return t
+    if not main_t:
+        raise HTTPException(409, "el modo rescate no está configurado (Ajustes → plantilla de rescate)")
+    raise HTTPException(409, "la VM usa la misma plantilla que el rescate: configura una plantilla de rescate alternativa")
+
+
+@app.post("/api/vms/{vm_id}/rescue")
+def vm_enter_rescue(vm_id: int, body: RescueIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    ensure_operable(vm, user)
+    ensure_not_rescue(vm)
+    tpl = rescue_template(db, vm)
+    password = body.password or secrets.token_urlsafe(12)
+    spec = tasks.build_spec(vm, None, None)
+    network = {k: spec[k] for k in tasks.NET_KEYS if spec.get(k) is not None}
+    was_running = vm.status == "running"
+    vm.status = "rescuing"
+    db.commit()
+    t = new_task(db, vm, user, "rescue-enter")
+    t.message = f"sistema de rescate: {tpl.name}"
+    db.commit()
+
+    def fn(db2, v):
+        job = agent_client.call(v.node, "POST", f"/vms/{v.uuid}/rescue",
+                                {"template": tpl.filename, "password": password, "ssh_key": body.ssh_key,
+                                 "network": network})["job_id"]
+        agent_client.wait_job(v.node, job, timeout=600)
+        v.rescue, v.status = True, "running"
+        db2.commit()
+    tasks.start(t.id, vm.id, fn, _restore_status(vm.id, was_running))
+    return {"task_id": t.id, "password": password, "template": tpl.name, "ip": vm.ipv4.address if vm.ipv4 else None}
+
+
+@app.delete("/api/vms/{vm_id}/rescue")
+def vm_exit_rescue(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    if not vm.rescue:
+        raise HTTPException(409, "la VM no está en modo rescate")
+    if vm.status in BUSY:
+        raise HTTPException(409, f"la VM está ocupada ({vm.status})")
+    vm.status = "rescuing"
+    db.commit()
+    t = new_task(db, vm, user, "rescue-exit")
+
+    def fn(db2, v):
+        job = agent_client.call(v.node, "DELETE", f"/vms/{v.uuid}/rescue")["job_id"]
+        agent_client.wait_job(v.node, job, timeout=600)
+        v.rescue, v.status = False, "running"
+        db2.commit()
+    tasks.start(t.id, vm.id, fn, _restore_status(vm.id, True))
+    return {"task_id": t.id}
 
 
 @app.get("/api/templates")
@@ -1007,6 +1224,7 @@ def admin_resize(vm_id: int, body: VMResize, me: User = Depends(admin_user), db:
     vm = get_or_404(db, VM, vm_id)
     plan = get_or_404(db, Plan, body.plan_id)
     ensure_operable(vm, me)
+    ensure_not_rescue(vm)
     if plan.id == vm.plan_id and (plan.vcpus, plan.ram_mb, plan.disk_gb) == (vm.vcpus, vm.ram_mb, vm.disk_gb):
         raise HTTPException(400, "la VM ya tiene ese plan")
     if plan.disk_gb < vm.disk_gb:
@@ -1037,6 +1255,7 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
     vm = get_or_404(db, VM, vm_id)
     tgt = get_or_404(db, Node, body.node_id)
     ensure_operable(vm, me)
+    ensure_not_rescue(vm)
     if tgt.id == vm.node_id:
         raise HTTPException(400, "la VM ya está en ese nodo")
     if not tgt.enabled:
@@ -1077,6 +1296,7 @@ def admin_apply_network(vm_id: int, me: User = Depends(admin_user), db: Session 
     """Aplica las IPs/MAC pendientes sin reinstalar (con el agente de QEMU de la VM)."""
     vm = get_or_404(db, VM, vm_id)
     ensure_operable(vm, me)
+    ensure_not_rescue(vm)
     if vm.status != "running":
         raise HTTPException(409, "la VM tiene que estar encendida")
     mac = tasks.target_mac(vm)
@@ -1421,8 +1641,8 @@ def run_auto_backups():
                     continue
                 if any(b.kind == "auto" and b.created_at.replace(tzinfo=None) > cutoff for b in vm.backups):
                     continue  # ya tiene el de hoy (o falló hoy: se reintenta mañana)
-                if lock_reason(vm):
-                    logging.info("backup automático de %s pospuesto: %s", vm.hostname, lock_reason(vm))
+                if lock_reason(vm) or vm.rescue:
+                    logging.info("backup automático de %s pospuesto: %s", vm.hostname, lock_reason(vm) or "modo rescate")
                     continue
                 b, t = queue_backup(db, vm, None, "auto")
                 backup_id, task_id = b.id, t.id

@@ -50,10 +50,10 @@ const fmtBytes = (b) => {
 };
 const LABELS = { running: "encendido", stopped: "apagado", creating: "creando", reinstalling: "reinstalando", deleting: "eliminando",
   error: "error", suspended: "suspendido", paused: "pausado", crashed: "caído", pending: "pendiente", done: "completada", failed: "fallida", admin: "admin",
-  restoring: "aplicando cambios", resizing: "cambiando plan", migrating: "migrando", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
+  restoring: "aplicando cambios", resizing: "cambiando plan", migrating: "migrando", rescuing: "modo rescate…", ready: "listo", reverting: "revirtiendo", manual: "manual", auto: "automático" };
 const badge = (s, extra = "", label) => `<span class="badge ${esc(s)} ${extra}">${esc(label || LABELS[s] || s)}</span>`;
 const LOCALE = "es-ES";
-const BUSY_STATES = ["creating", "reinstalling", "deleting", "restoring", "resizing", "migrating"];
+const BUSY_STATES = ["creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing"];
 const fmtDate = (s) => new Date(s).toLocaleString(LOCALE);
 const vmBadges = (v) => (v.suspended ? badge("suspended", "", v.suspend_reason === "traffic" ? "suspendido (tráfico)" : "suspendido") : badge(v.status, "live"))
   + (v.throttled ? " " + badge("pending", "", "velocidad limitada") : "");
@@ -163,7 +163,7 @@ function shell(active, content) {
   if (ME.is_admin) {
     nav += `<div class="sec">Administración</div>${link("/admin", "Resumen")}${link("/admin/vms", "Servidores virtuales")}
       ${link("/admin/nodes", "Nodos")}${link("/admin/plans", "Planes")}${link("/admin/templates", "Plantillas de SO")}
-      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/storages", "Destinos de backup")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}${link("/admin/settings", "Ajustes")}`;
+      ${link("/admin/ips", "Pools de IP")}${link("/admin/backups", "Backups")}${link("/admin/isos", "ISOs")}${link("/admin/storages", "Destinos de backup")}${link("/admin/traffic", "Tráfico")}${link("/admin/users", "Usuarios")}${link("/admin/tasks", "Tareas")}${link("/admin/settings", "Ajustes")}`;
   }
   app.innerHTML = `<div class="layout"><nav class="side"><div class="brand"><span class="dot"></span>VMPanel</div>${nav}
     <div class="foot">${esc(ME.email)}<br><a href="#" id="logout" style="padding:0;color:inherit;text-decoration:underline">Cerrar sesión</a></div></nav>
@@ -228,6 +228,7 @@ async function viewVM(id) {
 
   const render = () => {
     const locked = busy() || (vm.suspended && !ME.is_admin);
+    const diskLocked = locked || vm.rescue;  // en modo rescate: nada que toque el disco o su definición
     shell(ME.is_admin && vm.user_id !== ME.id ? "/admin/vms" : "/", `
       <div class="row between"><h1>${esc(vm.hostname)} ${vmBadges(vm)}</h1>
       <div class="row">
@@ -238,6 +239,10 @@ async function viewVM(id) {
         <button class="btn primary" id="console" ${locked || vm.status !== "running" ? "disabled" : ""}>🖥 Consola VNC</button>
       </div></div>
       ${vm.suspended ? `<div class="card" style="border-color:var(--err)">Este servidor está suspendido. Contacta con soporte.</div>` : ""}
+      ${vm.rescue ? `<div class="notice err" style="margin:0 0 18px">🛟 <b>Modo rescate activo.</b> Entra por SSH a ${esc(vm.ipv4 || vm.ipv6 || "su IP")} como root
+        con la contraseña de rescate. Tu disco está en <span class="mono">/dev/vdb</span> (p. ej. <span class="mono">mount /dev/vdb1 /mnt</span>).
+        Snapshots, backups y reinstalación están bloqueados hasta que salgas.
+        <button class="btn sm" id="rescue-exit" ${busy() ? "disabled" : ""} style="margin-left:8px">Salir del modo rescate</button></div>` : ""}
       <div class="grid" id="stats">${["CPU", "RAM", "Disco (lectura / escritura)", "Red (RX / TX)"].map((k) => `<div class="stat"><div class="k">${k}</div><div class="v">—</div></div>`).join("")}</div>
       <div class="card" id="traffic"><h2>Tráfico</h2><div class="muted">Cargando…</div></div>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
@@ -250,7 +255,7 @@ async function viewVM(id) {
           <div>Plan</div><div>${esc(vm.plan || "—")}</div>
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
-          <div>Usuario SSH</div><div><span class="mono">root</span> <button class="btn sm" id="rootpw" ${locked || vm.status !== "running" ? "disabled" : ""}>Cambiar contraseña</button></div>
+          <div>Usuario SSH</div><div><span class="mono">root</span> <button class="btn sm" id="rootpw" ${diskLocked || vm.status !== "running" ? "disabled" : ""}>Cambiar contraseña</button></div>
           <div>Agente QEMU</div><div id="guest" class="muted">${vm.status === "running" ? "comprobando…" : "—"}</div>
           ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Modo de red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual (se aplica reiniciando la VM).${ME.is_admin && !locked && vm.status === "running" ? ` <button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : ""}</div>` : ""}</div>` : ""}
         </div></div>
@@ -259,24 +264,39 @@ async function viewVM(id) {
           <label>Sistema operativo</label><select name="template_id" data-int>${templates.map((t) => `<option value="${t.id}" ${t.id === vm.template_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
           <label>Contraseña root (vacío = generar)</label><input name="password" type="password" minlength="8" autocomplete="new-password">
           <label>Clave SSH pública (opcional)</label><textarea name="ssh_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
-          <button class="btn danger" style="margin-top:14px" ${locked ? "disabled" : ""}>Reinstalar</button></form>
+          <button class="btn danger" style="margin-top:14px" ${diskLocked ? "disabled" : ""}>Reinstalar</button></form>
         </div>
       </div>
       ${ME.is_admin ? `<div class="card"><h2>Administración</h2><div class="row">
         ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
-        <button class="btn" id="resize" ${locked ? "disabled" : ""}>Cambiar plan</button>
-        <button class="btn" id="migrate" ${locked ? "disabled" : ""}>Migrar a otro nodo</button>
+        <button class="btn" id="resize" ${diskLocked ? "disabled" : ""}>Cambiar plan</button>
+        <button class="btn" id="migrate" ${diskLocked ? "disabled" : ""}>Migrar a otro nodo</button>
         <button class="btn danger" id="delete" ${vm.status === "deleting" ? "disabled" : ""}>Eliminar servidor</button></div></div>` : ""}
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><div class="row between"><h2>Snapshots</h2><span class="muted" id="snap-count"></span></div>
           <p class="muted" style="margin-top:0">Puntos de restauración rápidos dentro del disco. Si la VM está encendida también guardan la memoria.</p>
           <div class="row" style="flex-wrap:nowrap"><input id="snap-desc" maxlength="200" placeholder="Descripción (p. ej. antes de actualizar)">
-          <button class="btn primary" id="snap-new" ${locked ? "disabled" : ""} style="white-space:nowrap">+ Snapshot</button></div>
+          <button class="btn primary" id="snap-new" ${diskLocked ? "disabled" : ""} style="white-space:nowrap">+ Snapshot</button></div>
           <div id="snapshots" class="muted" style="margin-top:12px">Cargando…</div></div>
         <div class="card"><div class="row between"><h2>Backups</h2><span class="muted" id="backup-count"></span></div>
           <p class="muted" style="margin-top:0" id="backup-policy">Copias completas del disco, guardadas fuera de la VM.</p>
-          <button class="btn primary" id="backup-new" ${locked ? "disabled" : ""}>+ Crear backup ahora</button>
+          <button class="btn primary" id="backup-new" ${diskLocked ? "disabled" : ""}>+ Crear backup ahora</button>
           <div id="backups" class="muted" style="margin-top:12px">Cargando…</div></div>
+      </div>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+        <div class="card"><h2>ISO</h2>
+          <p class="muted" style="margin-top:0">Monta una ISO para instalar tu propio sistema desde la consola VNC o usar sus herramientas.</p>
+          <div class="kv" style="grid-template-columns:auto 1fr;margin-bottom:10px"><div>Montada</div><div>${vm.iso ? `<b>${esc(vm.iso.name)}</b>${vm.boot_iso ? " · arranca desde ella" : ""}` : "ninguna"}</div></div>
+          <div class="row" style="flex-wrap:nowrap"><select id="iso-sel"><option value="">Cargando…</option></select>
+            <button class="btn primary" id="iso-mount" ${diskLocked ? "disabled" : ""} style="white-space:nowrap">Montar</button></div>
+          <label class="check"><input type="checkbox" id="iso-boot"> Arrancar desde la ISO (reinicia la VM)</label>
+          ${vm.iso ? `<button class="btn" id="iso-eject" style="margin-top:10px" ${diskLocked ? "disabled" : ""}>Expulsar ISO${vm.boot_iso ? " y arrancar del disco" : ""}</button>` : ""}
+        </div>
+        <div class="card"><h2>Modo rescate</h2>
+          <p class="muted" style="margin-top:0">Arranca un sistema limpio con tu misma IP y acceso SSH, con tu disco conectado como <span class="mono">/dev/vdb</span>
+            para reparar el sistema o recuperar datos. Tu disco no se modifica.</p>
+          ${vm.rescue ? `<p><b>Activo.</b></p>` : `<button class="btn" id="rescue-enter" ${locked ? "disabled" : ""}>Entrar en modo rescate</button>`}
+        </div>
       </div>
       <div class="card"><h2>Tareas recientes</h2><div id="tasks" class="muted">Cargando…</div></div>`);
 
@@ -361,6 +381,44 @@ async function viewVM(id) {
         : "Se configurará la red dentro de la VM sin reiniciarla (corte de red de unos segundos).", async () => {
         await api("POST", `/admin/vms/${id}/apply-network`); toast("Aplicando la red…"); vm = await api("GET", `/vms/${id}`); render();
       }, false)));
+    api("GET", `/isos?vm_id=${id}`).then((isos) => {
+      const sel = $("#iso-sel"); if (!sel) return;
+      sel.innerHTML = isos.length ? isos.map((i) => `<option value="${i.id}" ${vm.iso && vm.iso.id === i.id ? "selected" : ""}>${esc(i.name)}</option>`).join("")
+        : `<option value="">No hay ISOs disponibles</option>`;
+      if (!isos.length) $("#iso-mount").disabled = true;
+    }).catch(() => {});
+    $("#iso-mount").onclick = () => {
+      const boot = $("#iso-boot").checked, isoId = Number($("#iso-sel").value);
+      const go = async () => {
+        try {
+          const r = await api("POST", `/vms/${id}/iso`, { iso_id: isoId, boot, restart: true });
+          toast(r.restarted ? "ISO montada: la VM ha arrancado desde ella (abre la consola)" : r.pending_restart ? "ISO montada: estará disponible tras reiniciar la VM" : "ISO montada");
+          vm = r.vm; render();
+        } catch (e) { toast(e.message, true); }
+      };
+      boot && vm.status === "running" ? confirmBox("La VM se apagará ordenadamente y arrancará desde la ISO.", go, false) : go();
+    };
+    const ej = $("#iso-eject");
+    if (ej) ej.onclick = async () => {
+      try { const r = await api("POST", `/vms/${id}/iso`, { iso_id: null }); toast("ISO expulsada" + (vm.boot_iso ? ": el próximo arranque será desde el disco" : "")); vm = r.vm; render(); }
+      catch (e) { toast(e.message, true); }
+    };
+    const re = $("#rescue-enter");
+    if (re) re.onclick = () => formModal("Entrar en modo rescate", [
+      { name: "password", label: "Contraseña root del rescate (vacío = generar)", type: "password", full: true },
+      { name: "ssh_key", label: "Clave SSH pública (opcional)", type: "textarea", full: true },
+    ], null, async (d) => {
+      const r = await api("POST", `/vms/${id}/rescue`, d);
+      closeModal();
+      showSecret(`Rescate (${r.template}) — contraseña de root`, r.password);
+      const box = $("#modal-box"); const p = document.createElement("p");
+      p.innerHTML = `En 1-2 minutos: <span class="mono">ssh root@${esc(r.ip || "IP")}</span>. Tu disco: <span class="mono">/dev/vdb</span>.`;
+      box.insertBefore(p, box.querySelector(".row"));
+      vm = await api("GET", `/vms/${id}`); render();
+    }, "Entrar");
+    const rx = $("#rescue-exit");
+    if (rx) rx.onclick = () => confirmBox("La VM se apagará y arrancará de nuevo desde su disco. Se borra el sistema de rescate.", async () => {
+      await api("DELETE", `/vms/${id}/rescue`); toast("Saliendo del modo rescate…"); vm = await api("GET", `/vms/${id}`); render(); }, false);
     loadGuest();
     loadTasks(); loadStats(); refreshLists(); loadTraffic();
   };
@@ -797,6 +855,39 @@ async function viewTraffic() {
   timers.push(setTimeout(route, 60000));
 }
 
+// ---------------- ISOs ----------------
+async function viewIsos() {
+  shell("/admin/isos", `<div class="row between"><h1>ISOs</h1><button class="btn primary" id="new">+ Añadir ISO</button></div>
+    <div class="card" id="isos"><div class="muted">Consultando los nodos…</div></div>
+    <div class="card muted">Cada nodo descarga la ISO de la URL a <span class="mono">/var/lib/vmpanel/isos/</span> (con verificación SHA-256 si la indicas).
+      También puedes copiar ISOs a mano a esa carpeta y añadirlas aquí con la misma URL de origen.
+      Las ISOs públicas las ven los clientes; las privadas, solo los administradores.</div>`);
+  const isos = await api("GET", "/admin/isos");
+  const el = $("#isos"); if (!el) return;
+  el.innerHTML = isos.length ? `<div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Archivo</th><th>Visible</th><th>En los nodos</th><th></th></tr></thead><tbody>
+    ${isos.map((i) => `<tr><td><b>${esc(i.name)}</b></td><td class="mono" style="font-size:12px">${esc(i.filename)}</td>
+      <td>${i.public ? "clientes" : "solo admin"}</td>
+      <td>${Object.entries(i.nodes).map(([n, size]) => `<div style="font-size:12px">${esc(n)}: ${size === null || size === undefined ? `<span class="muted">no está (o descargando)</span>` : badge("done", "", fmtBytes(size))}</div>`).join("") || "—"}</td>
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-sync="${i.id}">Descargar donde falte</button>
+        <button class="btn sm" data-edit="${i.id}">Editar</button> <button class="btn sm danger" data-del="${i.id}">Borrar</button></td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Sin ISOs.</div>`;
+  $("#new").onclick = () => formModal("Añadir ISO", [
+    { name: "name", label: "Nombre visible", required: true, placeholder: "SystemRescue 11" },
+    { name: "url", label: "URL de descarga", required: true, full: true, placeholder: "https://…/systemrescue.iso" },
+    { name: "sha256", label: "SHA-256 (opcional, recomendado)", full: true },
+    { name: "public", label: "Visible para los clientes", type: "checkbox", value: true },
+  ], null, async (d) => { d.sha256 = d.sha256 || ""; await api("POST", "/admin/isos", d); closeModal(); toast("Descargando en los nodos (ver Tareas)"); route(); });
+  el.querySelectorAll("[data-sync]").forEach((b) => (b.onclick = async () => {
+    const r = await api("POST", `/admin/isos/${b.dataset.sync}/sync`); toast(r.started.length ? "Descargando en: " + r.started.join(", ") : "Ya está en todos los nodos"); }));
+  el.querySelectorAll("[data-edit]").forEach((b) => (b.onclick = () => {
+    const it = isos.find((x) => x.id === Number(b.dataset.edit));
+    formModal("Editar ISO", [{ name: "name", label: "Nombre visible", required: true }, { name: "public", label: "Visible para los clientes", type: "checkbox" }], it,
+      async (d) => { await api("PUT", `/admin/isos/${it.id}`, { ...it, ...d }); closeModal(); route(); });
+  }));
+  el.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => confirmBox("Se borrará la ISO de todos los nodos.", async () => {
+    await api("DELETE", `/admin/isos/${b.dataset.del}`); toast("Eliminada"); route(); })));
+}
+
 // ---------------- destinos remotos de backups ----------------
 function storageFields(kind, it) {
   const secret = (name, label) => ({ name, label: it?.["has_" + name] ? `${label} (vacío = no cambiar)` : label, type: name === "private_key" ? "textarea" : "password", full: name === "private_key" });
@@ -856,7 +947,8 @@ async function viewStorages() {
 
 // ---------------- ajustes: email ----------------
 async function viewSettings() {
-  const [s, emails] = await Promise.all([api("GET", "/admin/settings"), api("GET", "/admin/emails")]);
+  const [s, emails, tpls] = await Promise.all([api("GET", "/admin/settings"), api("GET", "/admin/emails"), api("GET", "/templates")]);
+  const tplOpts = [{ value: "", label: "— sin configurar —" }, ...tpls.map((t) => ({ value: String(t.id), label: t.name }))];
   const bool = (v) => v === true || v === "true";
   shell("/admin/settings", `<h1>Ajustes</h1>
     <div class="card"><h2>Servidor de correo (SMTP)</h2><form id="smtp"><div class="form-grid">
@@ -871,6 +963,11 @@ async function viewSettings() {
       ${field({ name: "admin_emails", label: "Emails de administración (coma; vacío = todos los admins)", full: true }, s.admin_emails)}
     </div><h2 style="margin-top:20px">Avisos activos</h2>
       ${Object.entries(s.events).map(([k, label]) => field({ name: "notify_" + k, label, type: "checkbox" }, bool(s["notify_" + k]))).join("")}
+      <h2 style="margin-top:20px">Modo rescate</h2>
+      <p class="muted" style="margin-top:0">Sistema que arranca en modo rescate. Si una VM se creó con esa misma plantilla se usa la alternativa
+        (dos discos de la misma imagen comparten el UUID del sistema de archivos y el rescate podría arrancar el disco del cliente).</p>
+      <div class="form-grid">${field({ name: "rescue_template", label: "Plantilla de rescate", options: tplOpts }, s.rescue_template)}
+        ${field({ name: "rescue_template_alt", label: "Alternativa (otra distribución)", options: tplOpts }, s.rescue_template_alt)}</div>
       <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>
     <div class="card"><h2>Enviar email de prueba</h2><form id="test" class="row" style="flex-wrap:nowrap">
       <input name="to" type="email" required value="${esc(ME.email)}"><button class="btn" style="white-space:nowrap">Enviar prueba</button></form>
@@ -928,6 +1025,7 @@ async function route() {
     else if (h === "/admin/backups") await viewBackups();
     else if (h === "/admin/traffic") await viewTraffic();
     else if (h === "/admin/storages") await viewStorages();
+    else if (h === "/admin/isos") await viewIsos();
     else if (h === "/admin/settings") await viewSettings();
     else location.hash = "#/";
   } catch (e) { if (ME) toast(e.message, true); }

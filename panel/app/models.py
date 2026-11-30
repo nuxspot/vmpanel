@@ -134,6 +134,10 @@ class VM(Base):
     # IPs con las que se creó/reinstaló por última vez (lo que tiene configurado dentro);
     # si difiere de las asignadas, el cambio se aplica al reinstalar. None = desconocido (VMs antiguas)
     net_applied: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    iso_id: Mapped[Optional[int]] = mapped_column(ForeignKey("isos.id"), nullable=True)  # ISO montada
+    boot_iso: Mapped[bool] = mapped_column(default=False)  # arranca desde la ISO
+    rescue: Mapped[bool] = mapped_column(default=False)    # en modo rescate
+    iso: Mapped[Optional["IsoImage"]] = relationship()
 
     @property
     def ipv4(self) -> Optional["IPAddress"]:
@@ -205,6 +209,18 @@ class BackupStorage(Base):
     kind: Mapped[str] = mapped_column(String(10))  # s3 | sftp
     config: Mapped[str] = mapped_column(Text, default="{}")
     keep_local: Mapped[bool] = mapped_column(default=True)  # conservar también la copia en el nodo
+    created_at: Mapped[datetime] = mapped_column(default=now)
+
+
+class IsoImage(Base):
+    """ISO de la biblioteca: se descarga en cada nodo (ISO_DIR/filename)."""
+    __tablename__ = "isos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    filename: Mapped[str] = mapped_column(String(200), unique=True)
+    url: Mapped[str] = mapped_column(String(1000), default="")
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    public: Mapped[bool] = mapped_column(default=True)  # visible para los clientes
     created_at: Mapped[datetime] = mapped_column(default=now)
 
 

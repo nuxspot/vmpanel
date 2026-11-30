@@ -1,4 +1,6 @@
 """Driver KVM vía libvirt. Discos qcow2 en STORAGE_DIR, plantillas cloud en TEMPLATE_DIR."""
+import copy
+import json
 import logging
 import os
 import re
@@ -142,6 +144,10 @@ class LibvirtDriver:
       <source file={quoteattr(seed)}/>
       <target dev='sda' bus='sata'/><readonly/>
     </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='sdb' bus='sata'/><readonly/>
+    </disk>
     {nic}
     <serial type='pty'><target port='0'/></serial>
     <console type='pty'><target type='serial' port='0'/></console>
@@ -174,6 +180,171 @@ class LibvirtDriver:
     def reinstall(self, spec: VMSpec):
         self.delete(spec.uuid, purge_backups=False)  # los backups sobreviven a la reinstalación
         self.create(spec)
+
+    # ---------- ISOs ----------
+    @staticmethod
+    def _iso_path(filename: str) -> str:
+        if not SAFE_NAME.match(filename) or not filename.lower().endswith(".iso"):
+            raise DriverError("nombre de ISO inválido")
+        return os.path.join(config.ISO_DIR, filename)
+
+    def list_isos(self):
+        os.makedirs(config.ISO_DIR, exist_ok=True)
+        return [{"filename": f, "size": os.path.getsize(os.path.join(config.ISO_DIR, f))}
+                for f in sorted(os.listdir(config.ISO_DIR)) if SAFE_NAME.match(f) and f.lower().endswith(".iso")]
+
+    def delete_iso(self, filename: str):
+        p = self._iso_path(filename)
+        if os.path.exists(p):
+            os.remove(p)
+
+    @staticmethod
+    def _set_boot(root, iso_first: bool) -> None:
+        """Orden de arranque por dispositivo: ISO (sdb) y luego disco, o solo disco.
+        (La ISO de cloud-init en sda no es arrancable: por eso no vale <boot dev='cdrom'/>.)"""
+        os_el = root.find("os")
+        for b in os_el.findall("boot"):
+            os_el.remove(b)
+        for d in root.findall("./devices/disk"):
+            for b in d.findall("boot"):
+                d.remove(b)
+        if iso_first:
+            disks = {d.find("target").get("dev"): d for d in root.findall("./devices/disk")}
+            ET.SubElement(disks["sdb"], "boot", order="1")
+            ET.SubElement(disks["vda"], "boot", order="2")
+        else:
+            ET.SubElement(os_el, "boot", dev="hd")
+
+    def mount_iso(self, uuid: str, filename: str | None, boot: bool, restart: bool) -> dict:
+        """Monta (o expulsa con filename=None) una ISO en el segundo lector y fija el orden de arranque."""
+        source = f"<source file={quoteattr(self._iso_path(filename))}/>" if filename else ""
+        if filename and not os.path.isfile(self._iso_path(filename)):
+            raise DriverError(f"la ISO {filename} no está en este nodo")
+        disk_xml = (f"<disk type='file' device='cdrom'><driver name='qemu' type='raw'/>{source}"
+                    f"<target dev='sdb' bus='sata'/><readonly/></disk>")
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            active = bool(dom.isActive())
+            has_sdb = "sdb" in self._cdroms(dom)
+            out = {"live": False, "restarted": False, "pending_restart": False}
+            if has_sdb:
+                flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if active else 0)
+                dom.updateDeviceFlags(disk_xml, flags)
+                out["live"] = active
+            else:  # VMs anteriores sin segundo lector: se añade a la definición (efectivo al arrancar)
+                dom.attachDeviceFlags(disk_xml, libvirt.VIR_DOMAIN_AFFECT_CONFIG)
+            before = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
+            root = ET.fromstring(before)
+            self._set_boot(root, bool(filename and boot))
+            boot_changed = self._boot_signature(ET.fromstring(before)) != self._boot_signature(root)
+            if boot_changed:
+                conn.defineXML(ET.tostring(root, encoding="unicode"))
+            # reiniciar solo si hace falta para ARRANCAR desde la ISO (o para que aparezca el lector nuevo);
+            # al expulsar, el orden de arranque nuevo ya vale para el próximo arranque
+            if active and filename and ((boot_changed and boot) or not has_sdb):
+                if restart:
+                    self._shutdown_wait(dom)
+                    dom = conn.lookupByName(_dom_name(uuid))
+                    dom.create()
+                    self._after_start(dom)
+                    out["restarted"] = True
+                else:
+                    out["pending_restart"] = True
+            return out
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _boot_signature(root) -> tuple:
+        os_boot = tuple(b.get("dev") for b in root.findall("./os/boot"))
+        dev_boot = tuple(sorted((d.find("target").get("dev"), b.get("order"))
+                                for d in root.findall("./devices/disk") for b in d.findall("boot")))
+        return os_boot, dev_boot
+
+    # ---------- modo rescate ----------
+    def _rescue_paths(self, uuid: str):
+        base = os.path.join(config.STORAGE_DIR, uuid)
+        return f"{base}-rescue.qcow2", f"{base}-rescue-seed.iso", f"{base}-prerescue.xml"
+
+    def in_rescue(self, uuid: str) -> bool:
+        return os.path.exists(self._rescue_paths(uuid)[2])
+
+    def enter_rescue(self, uuid: str, spec: VMSpec, template: str):
+        """Arranca un sistema limpio (capa sobre la plantilla) con la misma red y el disco original como vdb."""
+        rdisk, rseed, saved = self._rescue_paths(uuid)
+        if os.path.exists(saved):
+            raise DriverError("la VM ya está en modo rescate")
+        tpl = self._template_path(template)
+        fmt = json.loads(qemu_img("info", "--output=json", tpl))["format"]
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            original = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
+            disk, _ = self._paths(uuid)
+            qemu_img("create", "-f", "qcow2", "-b", tpl, "-F", fmt, rdisk)
+            if virtual_size(rdisk) < 10 * 1024**3:
+                qemu_img("resize", rdisk, "10G")
+            build_seed_iso(spec, rseed)
+            root = ET.fromstring(original)
+            disks = {d.find("target").get("dev"): d for d in root.findall("./devices/disk")}
+            vdb = copy.deepcopy(disks["vda"])          # el disco del cliente, intacto, como segundo disco
+            vdb.find("target").set("dev", "vdb")
+            disks["vda"].find("source").set("file", rdisk)
+            devices = root.find("devices")
+            devices.insert(list(devices).index(disks["vda"]) + 1, vdb)
+            src = disks["sda"].find("source")
+            if src is None:
+                src = ET.SubElement(disks["sda"], "source")
+            src.set("file", rseed)
+            self._set_boot(root, False)
+            with open(saved, "w") as f:
+                f.write(original)
+            try:
+                self._shutdown_wait(dom)
+                conn.defineXML(ET.tostring(root, encoding="unicode"))
+                dom = conn.lookupByName(_dom_name(uuid))
+                dom.create()
+                self._after_start(dom)
+            except Exception:
+                conn.defineXML(original)  # dejarla como estaba
+                os.remove(saved)
+                raise
+        except Exception as e:  # noqa: BLE001 - cualquier fallo: no dejar archivos de rescate a medias
+            for p in (rdisk, rseed):
+                if os.path.exists(p) and not os.path.exists(saved):
+                    os.remove(p)
+            raise e if isinstance(e, DriverError) else DriverError(str(e))
+        finally:
+            conn.close()
+
+    def exit_rescue(self, uuid: str):
+        rdisk, rseed, saved = self._rescue_paths(uuid)
+        if not os.path.exists(saved):
+            raise DriverError("la VM no está en modo rescate")
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            self._shutdown_wait(dom)
+            with open(saved) as f:
+                conn.defineXML(f.read())
+            for p in (rdisk, rseed, saved):
+                if os.path.exists(p):
+                    os.remove(p)
+            dom = conn.lookupByName(_dom_name(uuid))
+            dom.create()
+            self._after_start(dom)
+        except libvirt.libvirtError as e:
+            raise DriverError(str(e))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _cdroms(dom) -> list[str]:
+        root = ET.fromstring(dom.XMLDesc(0))
+        return [d.find("target").get("dev") for d in root.findall("./devices/disk[@device='cdrom']")]
 
     # ---------- migración entre nodos ----------
     def export_prepare(self, uuid: str) -> dict:
@@ -438,7 +609,7 @@ class LibvirtDriver:
                                   | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA)
         finally:
             conn.close()
-        for p in self._paths(uuid):
+        for p in (*self._paths(uuid), *self._rescue_paths(uuid)):
             if os.path.exists(p):
                 os.remove(p)
         if purge_backups:
@@ -508,9 +679,10 @@ class LibvirtDriver:
             # con la VM encendida se guarda también la RAM (checkpoint completo);
             # el CD de cloud-init es de solo lectura y se excluye
             memory = "internal" if dom.isActive() else "no"
+            skip = "".join(f"<disk name='{t}' snapshot='no'/>" for t in self._cdroms(dom))
             xml = (f"<domainsnapshot><name>{name}</name><description>{escape(description[:200])}</description>"
                    f"<memory snapshot='{memory}'/><disks><disk name='vda' snapshot='internal'/>"
-                   f"<disk name='sda' snapshot='no'/></disks></domainsnapshot>")
+                   f"{skip}</disks></domainsnapshot>")
             dom.snapshotCreateXML(xml, libvirt.VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC)
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
@@ -576,9 +748,10 @@ class LibvirtDriver:
     def _live_backup(self, dom, target: str):
         if os.path.exists(target):
             os.remove(target)
+        skip = "".join(f"<disk name='{t}' backup='no'/>" for t in self._cdroms(dom))
         xml = (f"<domainbackup mode='push'><disks>"
                f"<disk name='vda' backup='yes' type='file'><driver type='qcow2'/><target file={quoteattr(target)}/></disk>"
-               f"<disk name='sda' backup='no'/></disks></domainbackup>")
+               f"{skip}</disks></domainbackup>")
         try:
             dom.backupBegin(xml, None, 0)
             while dom.jobInfo()[0] != libvirt.VIR_DOMAIN_JOB_NONE:

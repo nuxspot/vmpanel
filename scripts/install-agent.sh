@@ -70,7 +70,7 @@ if [ "$SKIP_KVM_CHECK" != "1" ]; then
 fi
 
 echo "==> Copiando el agente a /opt/vmpanel/agent"
-install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates /var/lib/vmpanel/backups
+install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates /var/lib/vmpanel/backups /var/lib/vmpanel/isos
 install -d -m 700 /etc/vmpanel
 rm -rf /opt/vmpanel/agent
 cp -r "$SRC_DIR/agent" /opt/vmpanel/agent
