@@ -61,7 +61,8 @@ def ensure(conn):
         conn.nwfilterDefineXML(xml)
 
 
-def filterref_xml(ip: str | None, ip6: str | None) -> str:
+def filterref_xml(ip: str | None, ip6: str | None, extra4=(), extra6=()) -> str:
+    """Con IPs adicionales, el parámetro se repite (libvirt crea las reglas para cada valor)."""
     from xml.sax.saxutils import quoteattr
 
     if not ip and not ip6:
@@ -69,7 +70,9 @@ def filterref_xml(ip: str | None, ip6: str | None) -> str:
     name = "clean-traffic" if not ip6 else ("vmpanel-clean-traffic" if ip else "vmpanel-clean-traffic-v6")
     params = ""
     if ip:
-        params += f"<parameter name='IP' value={quoteattr(ip)}/>"
+        for a in [ip, *extra4]:
+            params += f"<parameter name='IP' value={quoteattr(a)}/>"
     if ip6:
-        params += f"<parameter name='IPV6' value={quoteattr(ip6)}/>"
+        for a in [ip6, *extra6]:
+            params += f"<parameter name='IPV6' value={quoteattr(a)}/>"
     return f"<filterref filter='{name}'>{params}</filterref>"

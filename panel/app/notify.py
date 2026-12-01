@@ -30,9 +30,13 @@ DEFAULTS = {
     # backups: incremental (bloques deduplicados) | full (un qcow2 comprimido por backup)
     "backup_format": "incremental", "backup_download": "true",
     # ciclo del tráfico de las VMs nuevas: calendar (mes natural, día 1) | creation (desde el día de alta)
-    "billing_cycle": "calendar",  # días que se conserva el registro de auditoría (0 = siempre)
+    "billing_cycle": "calendar",
+    # DNS inverso: PowerDNS (API) o ninguno (se guarda y se exporta en CSV)
+    "rdns_provider": "", "pdns_url": "", "pdns_api_key": "", "pdns_server": "localhost",
+    "rdns_default": "hostname",          # PTR de las IPs nuevas = nombre de la VM ("" = ninguno)
+    "rdns_client_edit": "true", "rdns_require_forward": "false",  # días que se conserva el registro de auditoría (0 = siempre)
 }
-SECRET_KEYS = {"smtp_password"}
+SECRET_KEYS = {"smtp_password", "pdns_api_key"}
 EVENTS = {
     "traffic_80": "Tráfico al 80 %",
     "traffic_100": "Tráfico superado",

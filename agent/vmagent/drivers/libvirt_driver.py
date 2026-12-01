@@ -28,6 +28,10 @@ log = logging.getLogger("vmagent.libvirt")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+def _extra_addrs(spec: VMSpec) -> list[str]:
+    return [a for fam in (4, 6) for a, _ in spec.extras(fam)]
+
+
 def _dom_name(uuid: str) -> str:
     return f"vm-{uuid}"
 
@@ -135,7 +139,7 @@ class LibvirtDriver:
             kbytes = spec.net_speed_mbps * 125  # Mbit/s -> KB/s
             bw = f"<bandwidth><inbound average='{kbytes}'/><outbound average='{kbytes}'/></bandwidth>"
         # nwfilter: impide falsificar MAC/IP/ARP desde la VM (IPv6 incluida, ver nwfilters.py)
-        anti_spoof = nwfilters.filterref_xml(spec.ip, spec.ip6)
+        anti_spoof = nwfilters.filterref_xml(spec.ip, spec.ip6, [a for a, _ in spec.extras(4)], [a for a, _ in spec.extras(6)])
         cputune = ""
         if spec.cpu_percent:
             quota = int(100000 * spec.cpu_percent / 100)
@@ -153,7 +157,7 @@ class LibvirtDriver:
   <name>{_dom_name(spec.uuid)}</name>
   <uuid>{spec.uuid}</uuid>
   <title>{escape(spec.hostname)}</title>
-  {"<metadata>" + routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6) + "</metadata>" if routed else ""}
+  {"<metadata>" + routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6, _extra_addrs(spec)) + "</metadata>" if routed else ""}
   <memory unit='MiB'>{spec.ram_mb}</memory>
   <currentMemory unit='MiB'>{spec.ram_mb}</currentMemory>
   <vcpu placement='static'>{spec.vcpus}</vcpu>
@@ -565,7 +569,7 @@ class LibvirtDriver:
         iface.find("mac").set("address", spec.mac)
         for fr in iface.findall("filterref"):
             iface.remove(fr)
-        ref = nwfilters.filterref_xml(spec.ip, spec.ip6)
+        ref = nwfilters.filterref_xml(spec.ip, spec.ip6, [a for a, _ in spec.extras(4)], [a for a, _ in spec.extras(6)])
         if ref:
             iface.append(ET.fromstring(ref))
         md = root.find("metadata")
@@ -576,7 +580,7 @@ class LibvirtDriver:
         if spec.network_mode == "routed":
             if md is None:
                 md = ET.SubElement(root, "metadata")
-            md.append(ET.fromstring(routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6)))
+            md.append(ET.fromstring(routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6, _extra_addrs(spec))))
         return ET.tostring(root, encoding="unicode")
 
     def _update_host_network(self, dom, spec: VMSpec):
@@ -586,12 +590,12 @@ class LibvirtDriver:
         new_iface = ET.tostring(ET.fromstring(new_xml).find("./devices/interface"), encoding="unicode")
         dom.updateDeviceFlags(new_iface, flags)
         if spec.network_mode == "routed":
-            md = routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6)
+            md = routing.metadata_xml(spec.ip, spec.gateway, spec.ip6, spec.gateway6, _extra_addrs(spec))
             dom.setMetadata(libvirt.VIR_DOMAIN_METADATA_ELEMENT, md, "vmpanel", routing.NS, flags)
         else:
             dom.setMetadata(libvirt.VIR_DOMAIN_METADATA_ELEMENT, None, None, routing.NS, flags)
         if spec.network_mode == "routed":  # rutas nuevas y fuera las viejas (sin depender de releer el XML)
-            routing.apply(routing.tap_name(spec.uuid), spec.ip, spec.gateway, spec.ip6, spec.gateway6)
+            routing.apply(routing.tap_name(spec.uuid), spec.ip, spec.gateway, spec.ip6, spec.gateway6, _extra_addrs(spec))
 
     def _restore_host_network(self, dom, old_root):
         try:
@@ -621,7 +625,7 @@ class LibvirtDriver:
         try:
             cfg = routing.routed_config(dom.XMLDesc(0))
             if cfg:
-                routing.apply(cfg["tap"], cfg["ip"], cfg["gateway"], cfg["ip6"], cfg["gateway6"])
+                routing.apply(cfg["tap"], cfg["ip"], cfg["gateway"], cfg["ip6"], cfg["gateway6"], cfg["extra"])
         except Exception as e:  # noqa: BLE001 - el bucle de reconciliación lo reintentará
             log.warning("red enrutada: %s", e)
 

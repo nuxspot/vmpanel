@@ -40,7 +40,8 @@ def tap_name(uuid: str) -> str:
     return "vr-" + uuid.replace("-", "")[:10]  # máx. 15 caracteres en Linux
 
 
-def metadata_xml(ip=None, gateway=None, ip6=None, gateway6=None) -> str:
+def metadata_xml(ip=None, gateway=None, ip6=None, gateway6=None, extra=()) -> str:
+    """extra: IPs adicionales (sin prefijo; en modo enrutado cada una es una ruta /32 o /128)."""
     attrs = []
     for name, value, version in (("ip", ip, 4), ("gateway", gateway, 4), ("ip6", ip6, 6), ("gateway6", gateway6, 6)):
         if value:
@@ -49,6 +50,8 @@ def metadata_xml(ip=None, gateway=None, ip6=None, gateway6=None) -> str:
             attrs.append(f"{name}='{value}'")
     if not ((ip and gateway) or (ip6 and gateway6)):
         raise ValueError("el modo enrutado necesita una IP con su gateway")
+    if extra:
+        attrs.append("extra='" + " ".join(str(ipaddress.ip_address(e)) for e in extra) + "'")
     return f"<vmpanel:net xmlns:vmpanel='{NS}'><vmpanel:routed {' '.join(attrs)}/></vmpanel:net>"
 
 
@@ -62,7 +65,7 @@ def routed_config(domain_xml: str) -> dict | None:
     if tgt is None or not TAP_RE.match(tgt.get("dev", "")):
         return None
     return {"tap": tgt.get("dev"), "ip": r.get("ip"), "gateway": r.get("gateway"),
-            "ip6": r.get("ip6"), "gateway6": r.get("gateway6")}
+            "ip6": r.get("ip6"), "gateway6": r.get("gateway6"), "extra": (r.get("extra") or "").split()}
 
 
 # ---------------- host ----------------
@@ -114,13 +117,16 @@ def setup_host(v4=True, v6=False):
         _sysctl("net.ipv6.conf.all.forwarding", "1")
 
 
-def apply(tap: str, ip=None, gateway=None, ip6=None, gateway6=None) -> bool:
-    """Configura la tap de una VM encendida: gateways en la tap y rutas /32 y /128 hacia la VM."""
+def apply(tap: str, ip=None, gateway=None, ip6=None, gateway6=None, extra=()) -> bool:
+    """Configura la tap de una VM encendida: gateways en la tap y rutas /32 y /128 hacia la VM
+    (también para sus IPs adicionales, que dependen de la principal de su familia)."""
     if not TAP_RE.match(tap):
         raise ValueError(f"tap inválida: {tap}")
-    for v in (ip, gateway, ip6, gateway6):
+    for v in (ip, gateway, ip6, gateway6, *extra):
         if v:
             ipaddress.ip_address(v)
+    extra4 = [e for e in extra if ip and gateway and ipaddress.ip_address(e).version == 4]
+    extra6 = [e for e in extra if ip6 and gateway6 and ipaddress.ip_address(e).version == 6]
     with _lock:
         setup_host(v4=bool(ip), v6=bool(ip6))
         if not os.path.exists(f"{SYS_NET}/{tap}"):
@@ -128,17 +134,19 @@ def apply(tap: str, ip=None, gateway=None, ip6=None, gateway6=None) -> bool:
         _ip("link", "set", "dev", tap, "up")
         if ip and gateway:
             _ip("addr", "replace", f"{gateway}/32", "dev", tap)
-            _ip("route", "replace", f"{ip}/32", "dev", tap)
+            for a in [ip, *extra4]:
+                _ip("route", "replace", f"{a}/32", "dev", tap)
             # la VM solo debe hablar con el host por esta tap (sin proxy ARP hacia dentro)
             _sysctl(f"net.ipv4.conf.{tap}.proxy_arp", "0")
         if ip6 and gateway6:
             _sysctl(f"net.ipv6.conf.{tap}.accept_ra", "0")
             gw6 = ipaddress.ip_address(gateway6)
             _ip("-6", "addr", "replace", f"{gateway6}/{64 if gw6.is_link_local else 128}", "dev", tap, "nodad")
-            _ip("-6", "route", "replace", f"{ip6}/128", "dev", tap)
-            for dev in uplinks(6) or uplinks(4):
-                _ip("-6", "neigh", "replace", "proxy", ip6, "dev", dev)
-        _prune_routes(tap, {ip} if ip else set(), {ip6} if ip6 else set())
+            for a in [ip6, *extra6]:
+                _ip("-6", "route", "replace", f"{a}/128", "dev", tap)
+                for dev in uplinks(6) or uplinks(4):
+                    _ip("-6", "neigh", "replace", "proxy", a, "dev", dev)
+        _prune_routes(tap, {ip, *extra4} if ip else set(), {ip6, *extra6} if ip6 else set())
         return True
 
 
@@ -258,10 +266,11 @@ def reconcile(conn):
             continue
         any_routed = True
         try:
-            if apply(cfg["tap"], cfg["ip"], cfg["gateway"], cfg["ip6"], cfg["gateway6"]) and cfg["ip6"]:
-                v6_vms.append((cfg["tap"], str(ipaddress.ip_address(cfg["ip6"]))))
-                for dev in uplinks(6) or uplinks(4):
-                    ndp.add(f"{dev}|{cfg['ip6']}")
+            if apply(cfg["tap"], cfg["ip"], cfg["gateway"], cfg["ip6"], cfg["gateway6"], cfg["extra"]) and cfg["ip6"]:
+                for a in [cfg["ip6"], *(e for e in cfg["extra"] if ipaddress.ip_address(e).version == 6)]:
+                    v6_vms.append((cfg["tap"], str(ipaddress.ip_address(a))))
+                    for dev in uplinks(6) or uplinks(4):
+                        ndp.add(f"{dev}|{a}")
         except (subprocess.CalledProcessError, ValueError) as e:
             log.warning("red enrutada de %s: %s", dom.name(), getattr(e, "stderr", e))
     with _lock:

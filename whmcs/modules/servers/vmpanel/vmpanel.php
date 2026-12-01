@@ -161,6 +161,32 @@ function vmpanel_templateId(array $params): int
     return (int) $params['configoption2'];
 }
 
+/** Opción configurable «IPs adicionales» (cantidad o desplegable «N|texto»); null = las del plan. */
+function vmpanel_extraIps(array $params)
+{
+    foreach (['IPs adicionales', 'Additional IPs', 'Extra IPs'] as $name) {
+        if (isset($params['configoptions'][$name]) && $params['configoptions'][$name] !== '') {
+            return max(0, (int) explode('|', (string) $params['configoptions'][$name])[0]);
+        }
+    }
+    return null;
+}
+
+/** Todas las IPs de la VM menos la IPv4 principal (para «IPs asignadas» de WHMCS). */
+function vmpanel_otherIps(array $vm): string
+{
+    $out = [];
+    foreach ($vm['ip_list'] ?? [] as $ip) {
+        if (!($ip['primary'] && (int) $ip['family'] === 4)) {
+            $out[] = $ip['address'];
+        }
+    }
+    if (!$out && !empty($vm['ipv6'])) {
+        $out[] = $vm['ipv6'];  // paneles anteriores sin ip_list
+    }
+    return implode("\n", $out);
+}
+
 function vmpanel_panelUser(array $params): int
 {
     $email = strtolower(trim($params['clientsdetails']['email']));
@@ -219,6 +245,10 @@ function vmpanel_CreateAccount(array $params)
         if ((int) $params['configoption3']) {
             $body['node_id'] = (int) $params['configoption3'];
         }
+        $extra = vmpanel_extraIps($params);
+        if ($extra !== null) {
+            $body['extra_ipv4'] = $extra;
+        }
         $billingDay = vmpanel_billingDay($params);
         if ($billingDay) {
             $body['billing_day'] = $billingDay;  // el tráfico se reinicia el mismo día que se factura
@@ -232,7 +262,7 @@ function vmpanel_CreateAccount(array $params)
             $params['model']->serviceProperties->save([VMPANEL_FIELD => $vm['id']]);
             $model = $params['model'];
             $model->dedicatedip = (string) ($vm['ipv4'] ?? '');
-            $model->assignedips = (string) ($vm['ipv6'] ?? '');
+            $model->assignedips = vmpanel_otherIps($vm);
             $model->username = 'root';
             $model->password = encrypt($password);
             $model->save();

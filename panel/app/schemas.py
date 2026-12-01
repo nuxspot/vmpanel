@@ -58,6 +58,7 @@ class PlanIn(BaseModel):
     max_snapshots: int = Field(default=2, ge=0, le=50)
     max_backups: int = Field(default=2, ge=0, le=100)
     auto_backups_keep: int = Field(default=0, ge=0, le=60)
+    extra_ipv4: int = Field(default=0, ge=0, le=64)
     overage_action: str = Field(default="throttle", pattern=r"^(none|throttle|suspend)$")
     throttle_mbps: int = Field(default=1, ge=1, le=10000)
     backup_storage_id: Optional[int] = None
@@ -118,6 +119,16 @@ class VMCreate(BaseModel):
     ssh_key: Optional[str] = None
     external_id: Optional[str] = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
     billing_day: Optional[int] = Field(default=None, ge=1, le=31)  # None = según Ajustes (día 1 o el de alta)
+    extra_ipv4: Optional[int] = Field(default=None, ge=0, le=64)   # None = las del plan
+
+
+class IpAdd(BaseModel):
+    family: int = Field(default=4, ge=4, le=6)
+    count: int = Field(default=1, ge=1, le=64)
+
+
+class RdnsIn(BaseModel):
+    rdns: str = Field(default="", max_length=253)
 
 
 class BillingDay(BaseModel):
@@ -181,6 +192,13 @@ class SettingsIn(BaseModel):
     backup_format: str = Field(default="incremental", pattern=r"^(incremental|full)$")
     backup_download: bool = True
     billing_cycle: str = Field(default="calendar", pattern=r"^(calendar|creation)$")
+    rdns_provider: str = Field(default="", pattern=r"^(|powerdns)$")
+    pdns_url: str = Field(default="", pattern=r"^(https?://\S+)?$")
+    pdns_api_key: str = ""
+    pdns_server: str = Field(default="localhost", pattern=r"^[A-Za-z0-9._-]*$")
+    rdns_default: str = Field(default="hostname", pattern=r"^(|hostname)$")
+    rdns_client_edit: bool = True
+    rdns_require_forward: bool = False
 
 
 class TestEmail(BaseModel):

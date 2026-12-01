@@ -73,6 +73,8 @@ def build_network_config(spec: VMSpec) -> str:
             addresses.append(f"{spec.ip6}/{spec.prefix6}")
             if spec.gateway6:
                 routes.append(_route(spec.ip6, spec.prefix6, spec.gateway6))
+        # IPs adicionales: más direcciones en la misma tarjeta (salen por el gateway de la principal)
+        addresses += [f"{a}/{p}" for fam in (4, 6) for a, p in spec.extras(fam)]
         # IPs fijas asignadas por el panel: sin DHCP (en modo enrutado no hay servidor y el arranque esperaría)
         eth = {"dhcp4": False, "addresses": addresses, "nameservers": {"addresses": spec.dns}}
         if spec.ip6:

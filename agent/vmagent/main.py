@@ -13,7 +13,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import chunkstore, config
 from .drivers import get_driver
@@ -87,6 +87,21 @@ class CreateVM(BaseModel):
     ip6: Optional[str] = None
     prefix6: int = Field(default=64, ge=1, le=128)
     gateway6: Optional[str] = None
+    extra_ips: list[str] = Field(default=[], max_length=256)  # «dirección/prefijo»
+
+    @field_validator("extra_ips")
+    @classmethod
+    def _check_extra(cls, v):
+        return _valid_extra(v)
+
+
+def _valid_extra(v: list[str]) -> list[str]:
+    import ipaddress
+    out = []
+    for e in v:
+        i = ipaddress.ip_interface(e)  # ValueError -> 422
+        out.append(f"{i.ip}/{i.network.prefixlen}")
+    return out
 
 
 def _run(fn, *a):
@@ -310,6 +325,12 @@ class NetworkIn(BaseModel):
     gateway6: Optional[str] = None
     dns: list[str] = ["1.1.1.1", "8.8.8.8"]
     network_mode: str = Field(default="bridge", pattern=r"^(bridge|routed)$")
+    extra_ips: list[str] = Field(default=[], max_length=256)
+
+    @field_validator("extra_ips")
+    @classmethod
+    def _check_extra(cls, v):
+        return _valid_extra(v)
 
 
 @app.get("/vms/{uuid}/guest", dependencies=[Depends(auth)])

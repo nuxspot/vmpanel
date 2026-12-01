@@ -50,7 +50,7 @@ class MockDriver:
                             "net": {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix,
                                     "gateway": spec.gateway, "mac": spec.mac, "ip6": spec.ip6,
                                     "prefix6": spec.prefix6 if spec.ip6 else None,
-                                    "gateway6": spec.gateway6}}
+                                    "gateway6": spec.gateway6, "extra_ips": spec.extra_ips}}
             self._save(d)
 
     def reinstall(self, spec: VMSpec):
@@ -254,7 +254,7 @@ class MockDriver:
             rebooted = bool(old.get("mac")) and old["mac"] != spec.mac
             v["net"] = {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix, "gateway": spec.gateway,
                         "mac": spec.mac, "ip6": spec.ip6, "prefix6": spec.prefix6 if spec.ip6 else None,
-                        "gateway6": spec.gateway6}
+                        "gateway6": spec.gateway6, "extra_ips": spec.extra_ips}
             self._save(d)
         time.sleep(1)
         return {"ok": True, "rebooted": rebooted}
@@ -300,7 +300,7 @@ class MockDriver:
                             "vcpus": spec.vcpus, "net_speed_mbps": spec.net_speed_mbps, "snapshots": snaps,
                             "net": {"mode": spec.network_mode, "ip": spec.ip, "prefix": spec.prefix, "gateway": spec.gateway,
                                     "mac": spec.mac, "ip6": spec.ip6, "prefix6": spec.prefix6 if spec.ip6 else None,
-                                    "gateway6": spec.gateway6}}
+                                    "gateway6": spec.gateway6, "extra_ips": spec.extra_ips}}
             self._save(d)
 
     # ---- ISOs y rescate simulados (las ISOs son archivos reales en ISO_DIR) ----

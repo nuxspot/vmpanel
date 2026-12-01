@@ -326,6 +326,35 @@ borre. Así nunca hay dos VMs con la misma IP configurada. La lista de IPs del p
 No se puede cambiar el modo de un pool que tiene IPs asignadas. Para pasar VMs de un modo a otro, crea un pool
 nuevo y reinstálalas en él.
 
+## IPs adicionales y DNS inverso (rDNS)
+
+**IPs adicionales.** Además de su IPv4 e IPv6 principales, un servidor puede tener más IPs:
+
+- El plan indica cuántas IPv4 adicionales recibe al crearse (`extra_ipv4`); la API y el módulo de WHMCS
+  (opción configurable «IPs adicionales») pueden pedir otro número. Si no hay suficientes libres, no se crea.
+- En la página del servidor, **Direcciones IP → + IPv4 adicional / + IPv6** y **Quitar**. Los cambios se aplican
+  dentro de la VM con **Aplicar ahora sin reinstalar** (agente de QEMU) o al reinstalar. Si se quita la principal,
+  la siguiente adicional pasa a ser la principal. Una IP quitada no se da a otro servidor hasta que se aplica la
+  red o se reinstala (cuarentena).
+- Dentro de la VM son direcciones extra en la misma tarjeta (netplan, NetworkManager o ifupdown) y salen por el
+  gateway de la principal. El filtro anti-suplantación las permite todas.
+- **Modo enrutado:** cada adicional es una ruta /32 (o /128 con proxy NDP) hacia la VM; es la forma recomendada
+  para las IPs adicionales de Hetzner/OVH (no necesitan MAC virtual).
+- **Modo bridge:** las adicionales salen con la MAC de la tarjeta de la VM, así que no se usan IPs de pools que
+  exigen MAC virtual (el panel lo indica). Valen IPs de la misma red o subredes enrutadas al servidor.
+- Al migrar, las adicionales también se sustituyen por IPs del destino, conservando su papel y su PTR.
+
+**DNS inverso.** Cada IP tiene su PTR. En **Ajustes → DNS inverso**:
+
+- **PowerDNS (API):** el panel crea, cambia y borra los PTR él solo, en la zona inversa más específica que tenga
+  PowerDNS (`1.217.95.in-addr.arpa.`, `8.f.4.0.1.0.a.2.ip6.arpa.`…; hay que crearlas antes). Si PowerDNS no
+  responde, lo reintenta. El botón **Probar PowerDNS** lista las zonas inversas que ve.
+- **Sin PowerDNS:** los PTR se guardan y se exportan con **Exportar CSV** para cargarlos en el panel del proveedor.
+- Por defecto, cada IP nueva recibe como PTR el nombre del servidor. Al liberar una IP (quitarla, borrar el
+  servidor o migrarlo) se borra su PTR, para que el siguiente cliente no herede el nombre del anterior.
+- Los clientes pueden cambiar el PTR de sus IPs (se puede desactivar). Opcionalmente se exige que el nombre
+  resuelva ya a esa IP (confirmación directa), para que nadie ponga en su IP el nombre de un dominio ajeno.
+
 ## Cambiar de plan y migrar entre nodos
 
 En la ficha de la VM (administración):
@@ -565,7 +594,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] MAC virtual por IP (Hetzner, OVH…).
 - [x] Modo de red enrutado sin bridge (IPv4 e IPv6).
 - [x] Aplicar cambios de IP o MAC sin reinstalar la VM, y cambiar la contraseña de root (agente de QEMU).
-- [ ] IPv6, IPs adicionales por VM y DNS inverso (rDNS).
+- [x] IPv6, IPs adicionales por VM y DNS inverso (rDNS) con PowerDNS.
 - [x] Cambiar de plan (subir/bajar) y migración en frío entre nodos.
 - [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
 - [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.

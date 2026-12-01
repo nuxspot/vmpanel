@@ -45,6 +45,8 @@ la terminación, el cambio de plan y el cambio de contraseña se aplican solos.
 | Actualización de uso (tarea diaria) | Copia a WHMCS el tráfico del periodo actual y los límites de tráfico y disco. |
 
 **Detalles importantes:**
+- **IPs adicionales:** crea una opción configurable llamada «IPs adicionales» (cantidad) y la VM se creará con esas
+  IPv4 extra (sin ella, las del plan). Todas las IPs que no son la principal aparecen en «IPs asignadas».
 - **Ciclo del tráfico = ciclo de facturación.** Al crear la VM, el módulo envía el día de la fecha de vencimiento
   del servicio: el contador de tráfico se reinicia ese día cada mes. Si cambias la fecha de vencimiento en WHMCS,
   cambia también el día en la página del servidor en el panel.

@@ -28,7 +28,8 @@ def _nm_args(spec: VMSpec) -> list[str]:
     v4dns = [d for d in spec.dns if ipaddress.ip_address(d).version == 4]
     v6dns = [d for d in spec.dns if ipaddress.ip_address(d).version == 6]
     if spec.ip:
-        a += ["ipv4.method", "manual", "ipv4.addresses", f"{spec.ip}/{spec.prefix}"]
+        a += ["ipv4.method", "manual", "ipv4.addresses",
+              ",".join([f"{spec.ip}/{spec.prefix}"] + [f"{x}/{p}" for x, p in spec.extras(4)])]
         if spec.gateway and _onlink(spec.ip, spec.prefix, spec.gateway):
             a += ["ipv4.gateway", "", "ipv4.routes", f"0.0.0.0/0 {spec.gateway} onlink=true"]
         else:
@@ -37,7 +38,8 @@ def _nm_args(spec: VMSpec) -> list[str]:
     else:
         a += ["ipv4.method", "disabled", "ipv4.addresses", "", "ipv4.gateway", "", "ipv4.routes", ""]
     if spec.ip6:
-        a += ["ipv6.method", "manual", "ipv6.addresses", f"{spec.ip6}/{spec.prefix6}"]
+        a += ["ipv6.method", "manual", "ipv6.addresses",
+              ",".join([f"{spec.ip6}/{spec.prefix6}"] + [f"{x}/{p}" for x, p in spec.extras(6)])]
         if spec.gateway6 and _onlink(spec.ip6, spec.prefix6, spec.gateway6):
             a += ["ipv6.gateway", "", "ipv6.routes", f"::/0 {spec.gateway6} onlink=true"]
         else:
@@ -61,6 +63,8 @@ def _eni(spec: VMSpec) -> str:
                 lines.append(f"    gateway {spec.gateway}")
         if spec.dns:
             lines.append(f"    dns-nameservers {' '.join(spec.dns)}")
+        for x, p in spec.extras(4):  # IPs adicionales
+            lines += [f"    post-up ip addr add {x}/{p} dev eth0 || true", f"    pre-down ip addr del {x}/{p} dev eth0 || true"]
     else:
         lines.append("iface eth0 inet manual")
     if spec.ip6:
@@ -70,6 +74,9 @@ def _eni(spec: VMSpec) -> str:
                 lines.append(f"    post-up ip -6 route replace default via {spec.gateway6} dev eth0 onlink")
             else:
                 lines.append(f"    gateway {spec.gateway6}")
+        for x, p in spec.extras(6):
+            lines += [f"    post-up ip -6 addr add {x}/{p} dev eth0 nodad || true",
+                      f"    pre-down ip -6 addr del {x}/{p} dev eth0 || true"]
     return "\n".join(lines) + "\n"
 
 

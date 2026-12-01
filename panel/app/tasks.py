@@ -27,7 +27,7 @@ from .models import VM, Backup, IPAddress, Snapshot, Task
 log = logging.getLogger("vmpanel.tasks")
 BUSY_VM = ("creating", "reinstalling", "deleting", "restoring", "resizing", "migrating", "rescuing")
 WORKERS = 4
-LIMITS = {"backup_auto": 1}         # como mucho N tareas de ese tipo a la vez (no saturar los discos)
+LIMITS = {"backup_auto": 1, "rdns": 1}  # rdns: de una en una y en orden         # como mucho N tareas de ese tipo a la vez (no saturar los discos)
 RETRY_DELAYS = [int(x) for x in os.environ.get("VMPANEL_TASK_RETRY_DELAYS", "30,60,120,300").split(",")]  # reintentos ante errores transitorios del nodo
 MAX_RESUMES = 3
 RESUME_MSG = "reanudando tras reiniciar el panel"
@@ -186,7 +186,7 @@ def _execute(task_id: int):
         except Exception as e:  # noqa: BLE001 - cualquier fallo queda registrado en la tarea
             db.rollback()
             task = db.get(Task, task_id)
-            transient = isinstance(e, agent_client.AgentError) and e.transient
+            transient = bool(getattr(e, "transient", False))  # nodo o servidor DNS que no responde
             n = task.attempts - 1
             if transient and n < len(RETRY_DELAYS):
                 delay = RETRY_DELAYS[n]
@@ -282,6 +282,9 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
     if vm.ipv6:
         p = vm.ipv6.pool
         spec.update(ip6=vm.ipv6.address, prefix6=p.prefix, gateway6=p.gateway)
+    # adicionales: en modo enrutado cada una es /32 o /128; en bridge, con el prefijo de su red
+    spec["extra_ips"] = [f"{i.address}/{(32 if i.pool.family == 4 else 128) if i.pool.mode == 'routed' else i.pool.prefix}"
+                         for i in vm.extra_ips]
     if vm.primary_ip:
         spec.update(dns=dns, network_mode=vm.primary_ip.pool.mode)
     return spec
@@ -289,7 +292,7 @@ def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
 
 
 
-NET_KEYS = ("mac", "ip", "prefix", "gateway", "ip6", "prefix6", "gateway6", "dns", "network_mode")
+NET_KEYS = ("mac", "ip", "prefix", "gateway", "ip6", "prefix6", "gateway6", "dns", "network_mode", "extra_ips")
 
 
 def target_mac(vm: VM) -> str:
@@ -466,7 +469,10 @@ def h_delete(ctx: Ctx):
                 log.exception("no se pudo borrar la copia remota del backup %s", b.id)
     agent_client.call(vm.node, "DELETE", f"/vms/{vm.uuid}", timeout=300)
     db = ctx.db
-    db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None))
+    from . import rdns
+    for ip in list(vm.ips):
+        rdns.on_release(db, ip)
+    db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None, extra=False))
     db.execute(update(Task).where(Task.vm_id == vm.id, Task.id != ctx.task.id).values(vm_id=None))
     ctx.task.vm_id = None
     db.delete(vm)
@@ -567,6 +573,30 @@ def h_backup_export(ctx: Ctx):
     ctx.db.commit()
 
 
+def _rdns_failed(ctx: Ctx, err):
+    ip = ctx.db.scalar(select(IPAddress).where(IPAddress.address == ctx.params.get("address")))
+    if ip:
+        ip.rdns_status = f"error: {err}"[:300]
+        ctx.db.commit()
+
+
+@handler("rdns", on_fail=_rdns_failed)
+def h_rdns(ctx: Ctx):
+    """Publica en PowerDNS el PTR ACTUAL de la IP (idempotente: no importa si es una tarea antigua)."""
+    from . import rdns
+    ip = ctx.db.scalar(select(IPAddress).where(IPAddress.address == ctx.params["address"]))
+    if ip is None:
+        return
+    s = notify.get_settings(ctx.db)
+    if not rdns.configured(s):
+        ip.rdns_status = "manual" if ip.rdns else ""
+        ctx.db.commit()
+        return
+    rdns.publish(ip.address, ip.rdns, s)
+    ip.rdns_status = "ok" if ip.rdns else ""
+    ctx.db.commit()
+
+
 def _backup_delete_failed(ctx: Ctx, err):
     _mark_failed(Backup, {"status": ctx.params.get("prev_status", "ready")})(ctx, err)
 
@@ -624,8 +654,9 @@ def _migrate_rollback(ctx: Ctx, err):
         return
     src, tgt = db.get(Node, st.get("src", vm.node_id)), db.get(Node, ctx.params["node_id"])
     for old_id, new_id in st.get("new_ips", []):  # IPs como estaban
-        db.get(IPAddress, new_id).vm_id = None
-        db.get(IPAddress, old_id).vm_id = vm.id
+        new, old = db.get(IPAddress, new_id), db.get(IPAddress, old_id)
+        old.vm_id, old.extra = vm.id, new.extra
+        new.vm_id, new.extra = None, False
     vm.node_id = src.id
     db.commit()
     if "job:import" in st:
@@ -662,10 +693,11 @@ def h_migrate(ctx: Ctx):
     # 1. IPs nuevas si las actuales no sirven en el destino (mismo modo para v4 y v6)
     if "new_ips" not in ctx.state:
         pairs, mode = [], None
+        extras = {i.id for i in vm.extra_ips}
         for ip in sorted(ips_to_replace(vm, tgt.id), key=lambda i: i.pool.family):
-            n = ALLOCATE(db, tgt, ip.pool.family, mode)
+            n = ALLOCATE(db, tgt, ip.pool.family, mode, extra=ip.id in extras)
             mode = mode or n.pool.mode
-            n.vm_id = vm.id  # reservada para esta VM (convive con la antigua hasta el cambio)
+            n.vm_id, n.extra = vm.id, ip.extra  # reservada para esta VM (convive con la antigua hasta el cambio)
             db.flush()
             pairs.append([ip.id, n.id])
         ctx.save(new_ips=pairs)  # misma transacción que la reserva: o se guardan ambas o ninguna
@@ -689,7 +721,8 @@ def h_migrate(ctx: Ctx):
                  snapshots_portable=exp.get("snapshots_portable", True))
     if not ctx.state.get("ips_switched"):
         for old_id, new_id in ctx.state["new_ips"]:
-            db.get(IPAddress, old_id).vm_id = None
+            old = db.get(IPAddress, old_id)
+            old.vm_id, old.extra = None, False
         ctx.save(ips_switched=True)
     db.refresh(vm)
     ctx.note("copiando al nodo destino")
@@ -700,6 +733,14 @@ def h_migrate(ctx: Ctx):
     imp = ctx.job("import", tgt, "POST", "/vms/import", body, timeout=24 * 3600)
     # 4. éxito: la VM vive en el destino
     vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
+    if not ctx.state.get("rdns_moved"):  # el PTR de cada IP vieja pasa a la nueva que la sustituye
+        from . import rdns
+        for old_id, new_id in ctx.state["new_ips"]:
+            old, new = db.get(IPAddress, old_id), db.get(IPAddress, new_id)
+            if old.rdns:
+                rdns.on_assign(db, new, vm, old.rdns)
+                rdns.on_release(db, old)
+        ctx.save(rdns_moved=True)
     lost_snaps = not (ctx.state.get("snapshots_portable", True) and imp.get("snapshots_kept", True))
     lost_note = ""
     if lost_snaps and vm.snapshots:  # snapshots de LVM/ZFS (o hacia LVM/ZFS): no se pueden trasladar

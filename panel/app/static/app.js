@@ -342,8 +342,8 @@ async function viewVM(id) {
         <div class="card"><h2>Información</h2><div class="kv">
           <div>IPv4</div><div class="mono">${esc(vm.ipv4 || "—")}${vm.gateway ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway)}</div>` : ""}</div>
           <div>IPv6</div><div class="mono">${esc(vm.ipv6 || "—")}${vm.gateway6 ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway6)}</div>` : ""}
-            ${ME.is_admin ? `<div style="font-family:system-ui;margin-top:4px">${vm.ipv6 ? `<button class="btn sm" id="ip6-del">Quitar IPv6</button>` : `<button class="btn sm" id="ip6-add">Asignar IPv6</button>`}</div>` : ""}
-            ${vm.ips_pending ? `<div style="font-family:system-ui;font-size:12px;color:var(--warn);margin-top:4px">⚠ las IPs han cambiado y aún no están configuradas dentro de la VM.${ME.is_admin && !locked && vm.status === "running" ? ` <button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : ""}</div>` : ""}</div>
+            </div>
+          ${vm.ip_list.length > (vm.ipv4 ? 1 : 0) + (vm.ipv6 ? 1 : 0) ? `<div>Adicionales</div><div>${vm.ip_list.filter((i) => !i.primary).length} IP · <a href="#ips-card" onclick="document.getElementById('ips-card').scrollIntoView();return false">ver</a></div>` : ""}
           <div>Sistema</div><div>${esc(vm.os || "—")}</div>
           <div>Plan</div><div>${esc(vm.plan || "—")}</div>
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
@@ -360,6 +360,10 @@ async function viewVM(id) {
           <button class="btn danger" style="margin-top:14px" ${diskLocked ? "disabled" : ""}>Reinstalar</button></form>
         </div>
       </div>
+      <div class="card" id="ips-card"><div class="row between"><h2 style="margin:0">Direcciones IP</h2>
+        ${ME.is_admin ? `<div class="row"><button class="btn sm" id="ip-add4" ${busy() ? "disabled" : ""}>+ IPv4 adicional</button>
+          <button class="btn sm" id="ip-add6" ${busy() ? "disabled" : ""}>+ IPv6</button></div>` : ""}</div>
+        <div id="ips" class="muted" style="margin-top:10px">Cargando…</div></div>
       ${ME.is_admin ? `<div class="card"><h2>Administración</h2><div class="row">
         ${vm.suspended ? `<button class="btn" id="unsuspend">Reactivar</button>` : `<button class="btn" id="suspend" ${busy() ? "disabled" : ""}>Suspender</button>`}
         <button class="btn" id="resize" ${diskLocked ? "disabled" : ""}>Cambiar plan</button>
@@ -448,9 +452,11 @@ async function viewVM(id) {
           }, false);
         }, "Continuar");
       };
-      const a6 = $("#ip6-add"), d6 = $("#ip6-del");
-      if (a6) a6.onclick = async () => { try { vm = await api("POST", `/admin/vms/${id}/ipv6`); toast("IPv6 asignada: " + vm.ipv6); render(); } catch (e) { toast(e.message, true); } };
-      if (d6) d6.onclick = () => confirmBox(`Se liberará la IPv6 ${vm.ipv6}.`, async () => { vm = await api("DELETE", `/admin/vms/${id}/ipv6`); render(); });
+      const addIp = (family) => async () => {
+        try { vm = await api("POST", `/admin/vms/${id}/ips`, { family }); toast(`IPv${family} añadida. Aplícala dentro de la VM con «Aplicar ahora sin reinstalar».`); render(); }
+        catch (e) { toast(e.message, true); }
+      };
+      $("#ip-add4").onclick = addIp(4); $("#ip-add6").onclick = addIp(6);
       $("#delete").onclick = () => confirmBox(`Se eliminará ${vm.hostname} y su disco de forma permanente.`, async () => {
         await api("DELETE", `/admin/vms/${id}`); toast("Eliminación en curso"); location.hash = "#/admin/vms";
       });
@@ -470,11 +476,7 @@ async function viewVM(id) {
         const r = await api("POST", `/vms/${id}/password`, d);
         closeModal(); showSecret("Nueva contraseña de root", r.password);
       }, "Cambiar");
-    document.querySelectorAll("[data-applynet]").forEach((b) => (b.onclick = () => confirmBox(
-      vm.mac_pending ? "Se configurará la red dentro de la VM y se reiniciará para cambiar su MAC (unos segundos sin servicio)."
-        : "Se configurará la red dentro de la VM sin reiniciarla (corte de red de unos segundos).", async () => {
-        await api("POST", `/admin/vms/${id}/apply-network`); toast("Aplicando la red…"); vm = await api("GET", `/vms/${id}`); render();
-      }, false)));
+    bindApplyNet();
     api("GET", `/isos?vm_id=${id}`).then((isos) => {
       const sel = $("#iso-sel"); if (!sel) return;
       sel.innerHTML = isos.length ? isos.map((i) => `<option value="${i.id}" ${vm.iso && vm.iso.id === i.id ? "selected" : ""}>${esc(i.name)}</option>`).join("")
@@ -514,7 +516,7 @@ async function viewVM(id) {
     if (rx) rx.onclick = () => confirmBox("La VM se apagará y arrancará de nuevo desde su disco. Se borra el sistema de rescate.", async () => {
       await api("DELETE", `/vms/${id}/rescue`); toast("Saliendo del modo rescate…"); vm = await api("GET", `/vms/${id}`); render(); }, false);
     loadGuest();
-    loadTasks(); loadStats(); refreshLists(); loadTraffic();
+    loadTasks(); loadStats(); refreshLists(); loadTraffic(); loadIps();
   };
 
   const rowBtns = (it, readyActions) => it.status === "ready" ? readyActions
@@ -595,6 +597,55 @@ async function viewVM(id) {
   }
 
   let tick = 0, showTable = false;
+  function bindApplyNet() {
+    document.querySelectorAll("[data-applynet]").forEach((b) => (b.onclick = () => confirmBox(
+      vm.mac_pending ? "Se configurará la red dentro de la VM y se reiniciará para cambiar su MAC (unos segundos sin servicio)."
+        : "Se configurará la red dentro de la VM sin reiniciarla (corte de red de unos segundos).", async () => {
+        await api("POST", `/admin/vms/${id}/apply-network`); toast("Aplicando la red…"); vm = await api("GET", `/vms/${id}`); render();
+      }, false)));
+  }
+
+  async function loadIps() {
+    let r;
+    try { r = await api("GET", `/vms/${id}/ips`); } catch { return; }
+    const el = $("#ips"); if (!el) return;
+    const st = (i) => !i.rdns ? "" : i.rdns_status === "ok" ? badge("running", "", "publicado")
+      : i.rdns_status === "pending" ? badge("pending", "", "publicando…")
+      : i.rdns_status.startsWith("error") ? (ME.is_admin ? `${badge("error", "", "error")}<div class="muted" style="font-size:12px">${esc(i.rdns_status.slice(7))}</div>`
+        : badge("pending", "", "pendiente (soporte)"))
+      : `<span class="muted" style="font-size:12px">${ME.is_admin ? "guardado (sin PowerDNS: exporta el CSV en Ajustes)" : "solicitado"}</span>`;
+    el.className = "";
+    el.innerHTML = (r.pending ? `<div class="notice" style="margin:0 0 10px">⚠ Las IPs han cambiado y aún no están configuradas dentro del servidor.
+        ${ME.is_admin && !busy() && vm.status === "running" ? `<button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : "Se aplicarán al reinstalarlo."}</div>` : "")
+      + (r.items.length ? `<div class="table-wrap"><table><thead><tr><th>IP</th><th>Tipo</th><th>DNS inverso (PTR)</th><th></th></tr></thead><tbody>
+      ${r.items.map((i) => `<tr><td class="mono">${esc(i.address)}</td>
+        <td>${badge(i.primary ? "running" : "stopped", "", i.primary ? "principal" : "adicional")} <span class="muted" style="font-size:12px">IPv${i.family}</span></td>
+        <td>${i.rdns ? `<span class="mono">${esc(i.rdns)}</span> ${st(i)}` : `<span class="muted">—</span>`}</td>
+        <td style="text-align:right;white-space:nowrap">${r.can_edit_rdns ? `<button class="btn sm" data-rdns="${i.id}">DNS inverso</button>` : ""}
+          ${ME.is_admin ? ` <button class="btn sm danger" data-ipdel="${i.id}" ${busy() ? "disabled" : ""}>Quitar</button>` : ""}</td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="muted">Sin IPs.</div>`);
+    el.querySelectorAll("[data-rdns]").forEach((b) => (b.onclick = () => {
+      const ip = r.items.find((i) => String(i.id) === b.dataset.rdns);
+      const box = modal(`<h2>DNS inverso de ${esc(ip.address)}</h2><form id="rdf"><p class="muted" style="margin-top:0">Nombre que devuelve la IP en una consulta inversa
+        (importante para el correo). Vacío = sin PTR.${r.require_forward && !ME.is_admin ? ` El nombre tiene que resolver ya a ${esc(ip.address)}.` : ""}</p>
+        ${field({ name: "rdns", label: "Nombre (p. ej. mail.ejemplo.com)" }, ip.rdns)}
+        <div class="row" style="justify-content:flex-end;margin-top:14px"><button type="button" class="btn" data-no>Cancelar</button><button class="btn primary">Guardar</button></div></form>`);
+      box.querySelector("[data-no]").onclick = closeModal;
+      box.querySelector("#rdf").onsubmit = async (e) => {
+        e.preventDefault();
+        try { await api("PUT", `/vms/${id}/ips/${ip.id}/rdns`, { rdns: formData(e.target).rdns || "" }); closeModal(); toast("DNS inverso guardado"); loadIps(); }
+        catch (err) { toast(err.message, true); }
+      };
+    }));
+    el.querySelectorAll("[data-ipdel]").forEach((b) => (b.onclick = () => {
+      const ip = r.items.find((i) => String(i.id) === b.dataset.ipdel);
+      confirmBox(`Se quitará ${ip.address} de este servidor${ip.primary ? " (es su IP principal: la siguiente pasará a principal)" : ""}. `
+        + "No se dará a otro servidor hasta aplicar la red o reinstalar.", async () => { vm = await api("DELETE", `/admin/vms/${id}/ips/${ip.id}`); render(); });
+    }));
+    bindApplyNet();
+    if (r.items.some((i) => i.rdns_status === "pending")) timers.push(setTimeout(loadIps, 4000));
+  }
+
   async function loadTraffic() {
     let t;
     try { t = await api("GET", `/vms/${id}/traffic`); } catch { return; }
@@ -816,7 +867,7 @@ const viewPlans = async () => { const storages = await api("GET", "/admin/storag
   columns: [["name", "Nombre"], ["vcpus", "vCPU"], ["ram_mb", "RAM", fmtMB], ["disk_gb", "Disco", (v) => v + " GB"],
     ["net_speed_mbps", "Red", (v) => (v ? v + " Mbit/s" : "∞")],
     ["bandwidth_gb", "Tráfico/mes", (v, it) => (v ? `${v} GB · ${{ throttle: "limita", suspend: "suspende", none: "avisa" }[it.overage_action]}` : "∞")], ["cpu_percent", "Límite CPU", (v) => (v ? v + "%" : "—")],
-    ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")],
+    ["max_snapshots", "Snapshots"], ["max_backups", "Backups"], ["auto_backups_keep", "Auto diarios", (v) => (v ? `${v} días` : "—")], ["extra_ipv4", "IPs extra", (v) => v || "—"],
     ["backup_storage_id", "Destino backups", (v) => (v ? esc(storages.find((s) => s.id === v)?.name || "?") : "solo nodo")]],
   fields: () => () => [
     { name: "name", label: "Nombre", required: true }, { name: "vcpus", label: "vCPU", type: "number", value: 1 },
@@ -830,6 +881,7 @@ const viewPlans = async () => { const storages = await api("GET", "/admin/storag
     { name: "max_snapshots", label: "Máximo de snapshots", type: "number", value: 2 },
     { name: "max_backups", label: "Máximo de backups manuales", type: "number", value: 2 },
     { name: "auto_backups_keep", label: "Backups diarios a conservar (0 = sin backups automáticos)", type: "number", value: 0, full: true },
+    { name: "extra_ipv4", label: "IPv4 adicionales al crear el servidor (además de la principal)", type: "number", value: 0, full: true },
     { name: "backup_storage_id", label: "Destino de los backups", int: true, full: true,
       options: [{ value: "", label: "Solo en el nodo" }, ...storages.map((s) => ({ value: s.id, label: `${s.name} (${s.kind.toUpperCase()})` }))] },
   ],
@@ -1178,6 +1230,18 @@ async function viewSettings() {
       <div class="form-grid">${field({ name: "billing_cycle", label: "Servidores nuevos", options: [
         { value: "calendar", label: "Mes natural (se reinicia el día 1)" }, { value: "creation", label: "Desde el día de alta de cada servidor" }] }, s.billing_cycle)}</div>
       <p class="muted" style="margin:4px 0 0">Los existentes conservan el suyo (se cambia en la página de cada servidor). El módulo de WHMCS usa la fecha de facturación del servicio.</p>
+      <h2 style="margin-top:20px">DNS inverso (rDNS)</h2>
+      <p class="muted" style="margin-top:0">Con PowerDNS el panel publica los PTR él solo (necesita las zonas inversas de tus redes).
+        Sin él, se guardan y se exportan en CSV para cargarlos en el panel del proveedor.</p>
+      <div class="form-grid">${field({ name: "rdns_provider", label: "Publicar en", options: [{ value: "", label: "— ninguno (solo guardar / CSV) —" }, { value: "powerdns", label: "PowerDNS (API)" }] }, s.rdns_provider)}
+        ${field({ name: "pdns_url", label: "URL de la API de PowerDNS", placeholder: "http://ns1.ejemplo.com:8081" }, s.pdns_url)}
+        ${field({ name: "pdns_api_key", label: s.has_pdns_api_key ? "Clave de la API (vacío = no cambiar)" : "Clave de la API", type: "password" }, "")}
+        ${field({ name: "pdns_server", label: "Servidor (server_id)" }, s.pdns_server || "localhost")}
+        ${field({ name: "rdns_default", label: "PTR de las IPs nuevas", options: [{ value: "hostname", label: "El nombre del servidor" }, { value: "", label: "Ninguno" }] }, s.rdns_default)}</div>
+      ${field({ name: "rdns_client_edit", label: "Los clientes pueden cambiar el DNS inverso de sus IPs", type: "checkbox" }, bool(s.rdns_client_edit))}
+      ${field({ name: "rdns_require_forward", label: "Exigir que el nombre resuelva a la IP (evita PTR a dominios ajenos)", type: "checkbox" }, bool(s.rdns_require_forward))}
+      <div class="row" style="margin-top:6px"><button type="button" class="btn sm" id="rdns-test">Probar PowerDNS</button>
+        <button type="button" class="btn sm" id="rdns-resync">Publicar todos los PTR</button><a class="btn sm" href="/api/admin/rdns.csv">Exportar CSV</a></div>
       <h2 style="margin-top:20px">Registro de auditoría</h2>
       <div class="form-grid">${field({ name: "audit_days", label: "Días que se conserva (0 = siempre)" }, s.audit_days)}</div>
       <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>
@@ -1199,6 +1263,13 @@ async function viewSettings() {
   $("#smtp").onsubmit = async (e) => {
     e.preventDefault();
     try { await api("PUT", "/admin/settings", formData(e.target)); toast("Ajustes guardados"); route(); } catch (err) { toast(err.message, true); }
+  };
+  $("#rdns-test").onclick = async () => {
+    try { const r = await api("POST", "/admin/rdns/test"); toast(`PowerDNS responde: ${r.zones} zonas, ${r.reverse_zones.length} inversas${r.reverse_zones.length ? " (" + r.reverse_zones.slice(0, 3).join(", ") + (r.reverse_zones.length > 3 ? "…" : "") + ")" : ""}`); }
+    catch (e) { toast(e.message, true); }
+  };
+  $("#rdns-resync").onclick = async () => {
+    try { const r = await api("POST", "/admin/rdns/resync"); toast(`${r.queued} PTR en cola para publicar`); } catch (e) { toast(e.message, true); }
   };
   $("#test").onsubmit = async (e) => {
     e.preventDefault(); const btn = e.target.querySelector("button"); btn.disabled = true;

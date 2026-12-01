@@ -34,6 +34,17 @@ class VMSpec:
     ip6: Optional[str] = None
     prefix6: int = 64
     gateway6: Optional[str] = None
+    # IPs adicionales «dirección/prefijo» (IPv4 e IPv6), además de la principal de cada familia
+    extra_ips: list[str] = field(default_factory=list)
+
+    def extras(self, family: int) -> list[tuple[str, int]]:
+        import ipaddress
+        out = []
+        for e in self.extra_ips or []:
+            i = ipaddress.ip_interface(e)
+            if i.version == family:
+                out.append((str(i.ip), i.network.prefixlen))
+        return out
 
 
 class DriverError(Exception):

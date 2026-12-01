@@ -63,6 +63,7 @@ class Plan(Base):
     max_snapshots: Mapped[int] = mapped_column(default=2)
     max_backups: Mapped[int] = mapped_column(default=2)        # backups manuales
     auto_backups_keep: Mapped[int] = mapped_column(default=0)  # backups diarios a conservar (0 = desactivado)
+    extra_ipv4: Mapped[int] = mapped_column(default=0)  # IPv4 adicionales al crear la VM
 
 
 class OSTemplate(Base):
@@ -98,6 +99,9 @@ class IPAddress(Base):
     address: Mapped[str] = mapped_column(String(64))
     vm_id: Mapped[Optional[int]] = mapped_column(ForeignKey("vms.id"), nullable=True)
     mac: Mapped[Optional[str]] = mapped_column(String(17), nullable=True)  # MAC virtual del proveedor
+    rdns: Mapped[str] = mapped_column(String(255), default="")          # PTR deseado ("" = ninguno)
+    extra: Mapped[bool] = mapped_column(default=False)                  # IP adicional (no la principal) de su VM
+    rdns_status: Mapped[str] = mapped_column(String(300), default="")   # "" | pending | ok | manual | error: ...
     pool: Mapped[IPPool] = relationship(back_populates="ips")
 
 
@@ -132,7 +136,8 @@ class VM(Base):
     node: Mapped[Node] = relationship(back_populates="vms")
     plan: Mapped[Optional[Plan]] = relationship()
     template: Mapped[Optional[OSTemplate]] = relationship()
-    ips: Mapped[list[IPAddress]] = relationship()
+    # primero las principales (extra=False) y luego las adicionales, cada grupo en orden de asignación
+    ips: Mapped[list[IPAddress]] = relationship(order_by=(IPAddress.extra, IPAddress.id))
     snapshots: Mapped[list["Snapshot"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
                                                        order_by="Snapshot.id.desc()")
     backups: Mapped[list["Backup"]] = relationship(back_populates="vm", cascade="all, delete-orphan",
@@ -159,6 +164,10 @@ class VM(Base):
     @property
     def primary_ip(self) -> Optional["IPAddress"]:
         return self.ipv4 or self.ipv6
+
+    @property
+    def extra_ips(self) -> list["IPAddress"]:
+        return [i for i in self.ips if i is not self.ipv4 and i is not self.ipv6]
 
     @property
     def net_signature(self) -> str:

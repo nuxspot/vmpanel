@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, audit, config, notify, tasks, traffic
+from . import agent_client, audit, config, notify, rdns, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, IsoImage, Node, OSTemplate, Plan,
                      Snapshot, Task, TrafficDaily, User)
@@ -26,7 +26,7 @@ from .schemas import (ChangePassword, IPMacIn, IsoIn, MountIso, RescueIn, RootPa
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from . import totp
 from .models import ApiKey, AuditLog
-from .schemas import ApiKeyIn, BillingDay, PasswordConfirm, TwoFactorDisable, TwoFactorEnable
+from .schemas import ApiKeyIn, BillingDay, IpAdd, PasswordConfirm, RdnsIn, TwoFactorDisable, TwoFactorEnable
 from .security import (COOKIE, admin_user, current_user, hash_password, login_limiter, make_session,
                        new_api_key, user_from_token, verify_password)
 
@@ -89,12 +89,18 @@ def iso(dt):
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
 
 
+def ip_out(ip: IPAddress, vm: VM) -> dict:
+    return {"id": ip.id, "address": ip.address, "family": ip.pool.family, "primary": not ip.extra,
+            "mode": ip.pool.mode, "rdns": ip.rdns, "rdns_status": ip.rdns_status}
+
+
 def vm_out(vm: VM, admin=False):
     d = {"id": vm.id, "uuid": vm.uuid, "hostname": vm.hostname, "status": vm.status,
          "suspended": vm.suspended, "suspend_reason": vm.suspend_reason, "throttled": vm.throttled,
          "billing_day": vm.billing_day,
          "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
+         "ip_list": [ip_out(i, vm) for i in vm.ips],
          "plan": vm.plan.name if vm.plan else None, "os": vm.template.name if vm.template else None,
          "template_id": vm.template_id, "created_at": iso(vm.created_at),
          "ipv4": vm.ipv4.address if vm.ipv4 else None, "ipv6": vm.ipv6.address if vm.ipv6 else None,
@@ -155,7 +161,8 @@ def row(obj, *fields):
 
 NODE_F = ("id", "name", "api_url", "bridge", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb", "disk_limit_gb")
 PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
-          "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps", "backup_storage_id")
+          "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps", "backup_storage_id",
+          "extra_ipv4")
 TPL_F = ("id", "name", "filename", "enabled")
 
 
@@ -1517,13 +1524,16 @@ def stale_addresses(db) -> dict[str, str]:
     return out
 
 
-def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None) -> IPAddress:
+def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None, extra: bool = False) -> IPAddress:
     q = (select(IPAddress).join(IPPool).where(IPAddress.vm_id.is_(None), IPPool.family == family)
          .where((IPPool.node_id == node.id) | IPPool.node_id.is_(None))
          .where(~IPPool.require_mac | IPAddress.mac.is_not(None))  # pools con MAC virtual: solo IPs con MAC
          .order_by(IPPool.node_id.is_(None), IPAddress.id))
     if mode:
         q = q.where(IPPool.mode == mode)  # la tarjeta de la VM es o bridge o enrutada, no ambas
+    if extra and mode != "routed":
+        # una IP adicional en bridge sale con la MAC de la tarjeta: no vale una IP que exija su propia MAC virtual
+        q = q.where(~IPPool.require_mac)
     if engine.dialect.name != "sqlite":
         q = q.with_for_update(skip_locked=True)
     stale = stale_addresses(db)
@@ -1532,7 +1542,9 @@ def allocate_ip(db, node: Node, family: int = 4, mode: str | None = None) -> IPA
         raise HTTPException(409, f"no quedan IPv{family} libres para el nodo {node.name}"
                                  + (f" en pools en modo {mode}" if mode else "") + " "
                                  "(no cuentan las IPs sin MAC en pools que la exigen, ni las que están en cuarentena porque "
-                                 "otra VM aún las tiene configuradas hasta aplicar su red o reinstalarla)")
+                                 "otra VM aún las tiene configuradas hasta aplicar su red o reinstalarla)"
+                                 + ("; como IP adicional en modo bridge no valen las de pools que exigen MAC virtual "
+                                    "(usa un pool enrutado)" if extra and mode != "routed" else ""))
     return ip
 
 
@@ -1567,7 +1579,15 @@ def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_u
             allocate_ip(db, node, 6, ip.pool.mode if ip else None).vm_id = vm.id
         except HTTPException:
             pass  # sin pool IPv6 compatible: la VM se crea solo con IPv4
+    n_extra = plan.extra_ipv4 if body.extra_ipv4 is None else body.extra_ipv4
+    for _ in range(n_extra if ip else 0):
+        x = allocate_ip(db, node, 4, ip.pool.mode, extra=True)  # si no hay, 409 y no se crea nada
+        x.vm_id, x.extra = vm.id, True
+        db.flush()
     db.commit()
+    db.refresh(vm)
+    for a in vm.ips:
+        rdns.on_assign(db, a, vm)
     password = body.password or secrets.token_urlsafe(12)
     request.state.audit_target, request.state.audit_vm_id = f"VM {vm.hostname} (#{vm.id}) de {owner.email}", vm.id
     t = tasks.enqueue(db, "create", vm=vm, user=me, params={"ssh_key": body.ssh_key}, secrets={"password": password})
@@ -1627,18 +1647,21 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
             raise HTTPException(502, str(e))
     # comprobar ya que habrá IPs libres en el destino para las que no sirvan allí
     replace = tasks.ips_to_replace(vm, tgt.id)
-    mode = None
+    mode, taken = None, set()
+    stale = stale_addresses(db)
     for ip in sorted(replace, key=lambda i: i.pool.family):
         q = select(IPAddress).join(IPPool).where(
             IPAddress.vm_id.is_(None), IPPool.family == ip.pool.family,
             (IPPool.node_id == tgt.id) | IPPool.node_id.is_(None),
-            ~IPPool.require_mac | IPAddress.mac.is_not(None))
+            ~IPPool.require_mac | IPAddress.mac.is_not(None)).order_by(IPPool.node_id.is_(None), IPAddress.id)
         if mode:
             q = q.where(IPPool.mode == mode)
-        stale = stale_addresses(db)
-        cand = next((c for c in db.scalars(q) if c.address not in stale), None)
+        if ip.extra and mode != "routed":
+            q = q.where(~IPPool.require_mac)
+        cand = next((c for c in db.scalars(q) if c.address not in stale and c.id not in taken), None)
         if not cand:
             raise HTTPException(409, f"el nodo {tgt.name} no tiene IPv{ip.pool.family} libres para sustituir {ip.address}")
+        taken.add(cand.id)
         mode = mode or cand.pool.mode
     was_running = vm.status == "running"
     vm.status = "migrating"
@@ -1665,6 +1688,125 @@ def admin_apply_network(vm_id: int, me: User = Depends(admin_user), db: Session 
     return {"task_id": t.id}
 
 
+@app.post("/api/admin/vms/{vm_id}/ips")
+def admin_add_ips(vm_id: int, body: IpAdd, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Añade IPs a la VM. Si no tiene ninguna de esa familia, la primera será su principal; las demás, adicionales.
+    Se configuran dentro de la VM con «Aplicar ahora sin reinstalar» (o al reinstalar)."""
+    vm = get_or_404(db, VM, vm_id)
+    if vm.status in BUSY:
+        raise HTTPException(409, f"la VM está ocupada ({vm.status})")
+    mode = vm.primary_ip.pool.mode if vm.primary_ip else None
+    added = []
+    for _ in range(body.count):
+        has_family = any(i.pool.family == body.family for i in vm.ips) or any(i.pool.family == body.family for i in added)
+        ip = allocate_ip(db, vm.node, body.family, mode, extra=has_family)
+        ip.vm_id, ip.extra = vm.id, has_family
+        mode = mode or ip.pool.mode
+        db.flush()
+        added.append(ip)
+    t = new_task(db, vm, me, "ip-add")
+    t.status, t.message = "done", ", ".join(i.address for i in added)
+    db.commit()
+    db.refresh(vm)
+    for ip in added:
+        rdns.on_assign(db, ip, vm)
+    return vm_out(db.get(VM, vm.id), True)
+
+
+@app.delete("/api/admin/vms/{vm_id}/ips/{ip_id}")
+def admin_remove_ip(vm_id: int, ip_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Quita una IP. Si era la principal de su familia, la siguiente adicional pasa a principal.
+    Hasta aplicar la red (o reinstalar), la IP queda en cuarentena: no se da a otra VM."""
+    vm = get_or_404(db, VM, vm_id)
+    ip = db.get(IPAddress, ip_id)
+    if not ip or ip.vm_id != vm.id:
+        raise HTTPException(404, "esa IP no es de esta VM")
+    if vm.status in BUSY:
+        raise HTTPException(409, f"la VM está ocupada ({vm.status})")
+    was_primary = not ip.extra
+    rdns.on_release(db, ip)
+    ip.vm_id, ip.extra = None, False
+    db.flush()
+    db.refresh(vm)
+    if was_primary:
+        nxt = next((i for i in vm.ips if i.pool.family == ip.pool.family), None)
+        if nxt:
+            nxt.extra = False
+    t = new_task(db, vm, me, "ip-remove")
+    t.status, t.message = "done", ip.address
+    db.commit()
+    return vm_out(db.get(VM, vm.id), True)
+
+
+@app.get("/api/vms/{vm_id}/ips")
+def list_vm_ips(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    s = notify.get_settings(db)
+    return {"items": [ip_out(i, vm) for i in vm.ips], "pending": vm.net_applied is not None and vm.net_applied != vm.net_signature,
+            "can_edit_rdns": user.is_admin or s["rdns_client_edit"] == "true",
+            "rdns_live": rdns.configured(s), "require_forward": s["rdns_require_forward"] == "true"}
+
+
+@app.put("/api/vms/{vm_id}/ips/{ip_id}/rdns")
+def set_rdns(vm_id: int, ip_id: int, body: RdnsIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    vm = own_vm(db, vm_id, user)
+    ip = db.get(IPAddress, ip_id)
+    if not ip or ip.vm_id != vm.id:
+        raise HTTPException(404, "esa IP no es de este servidor")
+    s = notify.get_settings(db)
+    if not user.is_admin:
+        if s["rdns_client_edit"] != "true":
+            raise HTTPException(403, "el DNS inverso lo gestiona el administrador")
+        if vm.suspended:
+            raise HTTPException(403, "VM suspendida, contacta con soporte")
+    try:
+        value = rdns.valid_name(body.rdns)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if value and not user.is_admin and s["rdns_require_forward"] == "true" and not rdns.resolves_to(value, ip.address):
+        raise HTTPException(400, f"{value} no resuelve a {ip.address}: crea antes el registro "
+                                 f"{'A' if ip.pool.family == 4 else 'AAAA'} en su DNS")
+    rdns.set_ptr(db, ip, value)
+    return ip_out(ip, vm)
+
+
+@app.post("/api/admin/rdns/test", dependencies=admin)
+def rdns_test(db: Session = Depends(get_db)):
+    s = notify.get_settings(db)
+    if not rdns.configured(s):
+        raise HTTPException(400, "configura y guarda antes la URL y la clave de la API de PowerDNS")
+    try:
+        return rdns.test(s)
+    except rdns.RdnsError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/admin/rdns/resync", dependencies=admin)
+def rdns_resync(db: Session = Depends(get_db)):
+    """Vuelve a publicar todos los PTR (p. ej. tras configurar PowerDNS)."""
+    if not rdns.configured(notify.get_settings(db)):
+        raise HTTPException(400, "PowerDNS no está configurado")
+    ips = list(db.scalars(select(IPAddress).where(IPAddress.vm_id.is_not(None), IPAddress.rdns != "")))
+    for ip in ips:
+        rdns.set_ptr(db, ip, ip.rdns)
+    return {"queued": len(ips)}
+
+
+@app.get("/api/admin/rdns.csv", dependencies=admin)
+def rdns_csv(db: Session = Depends(get_db)):
+    """ip,ptr,servidor (para cargar el DNS inverso en el panel del proveedor si no se usa PowerDNS)."""
+    import csv
+    import io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["ip", "ptr", "servidor"])
+    for ip in db.scalars(select(IPAddress).where(IPAddress.vm_id.is_not(None), IPAddress.rdns != "").order_by(IPAddress.id)):
+        cells = [ip.address, ip.rdns, db.get(VM, ip.vm_id).hostname]
+        w.writerow(["'" + c if c[:1] in ("=", "+", "-", "@") else c for c in cells])
+    return Response(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="rdns.csv"'})
+
+
 @app.post("/api/admin/vms/{vm_id}/ipv6")
 def admin_add_ipv6(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
     """Asigna una IPv6 (mismo modo de red que su IPv4). Dentro de la VM se aplica al reinstalarla."""
@@ -1676,6 +1818,7 @@ def admin_add_ipv6(vm_id: int, me: User = Depends(admin_user), db: Session = Dep
     new_task(db, vm, me, "ipv6-add").message = ip.address
     db.commit()
     db.refresh(vm)
+    rdns.on_assign(db, ip, vm)
     return vm_out(vm, True)
 
 
@@ -1685,7 +1828,8 @@ def admin_remove_ipv6(vm_id: int, me: User = Depends(admin_user), db: Session = 
     if not vm.ipv6:
         raise HTTPException(404, "la VM no tiene IPv6")
     addr = vm.ipv6.address
-    vm.ipv6.vm_id = None
+    rdns.on_release(db, vm.ipv6)
+    vm.ipv6.vm_id, vm.ipv6.extra = None, False
     new_task(db, vm, me, "ipv6-remove").message = addr
     db.commit()
     db.expire(vm)
