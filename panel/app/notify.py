@@ -28,7 +28,9 @@ DEFAULTS = {
     "rescue_template": "", "rescue_template_alt": "",
     "audit_days": "365",
     # backups: incremental (bloques deduplicados) | full (un qcow2 comprimido por backup)
-    "backup_format": "incremental", "backup_download": "true",  # días que se conserva el registro de auditoría (0 = siempre)
+    "backup_format": "incremental", "backup_download": "true",
+    # ciclo del tráfico de las VMs nuevas: calendar (mes natural, día 1) | creation (desde el día de alta)
+    "billing_cycle": "calendar",  # días que se conserva el registro de auditoría (0 = siempre)
 }
 SECRET_KEYS = {"smtp_password"}
 EVENTS = {

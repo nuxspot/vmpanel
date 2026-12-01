@@ -42,9 +42,12 @@ la terminación, el cambio de plan y el cambio de contraseña se aplican solos.
 | Cambiar contraseña | Cambia la contraseña de root dentro de la VM (necesita el agente de QEMU). |
 | Encender / Reiniciar / Apagar | Botones en el área de cliente y en la ficha del servicio. |
 | Abrir en el panel | Inicia sesión en el panel como el cliente con un enlace de un solo uso (2 minutos): consola VNC, reinstalación, snapshots, backups, ISOs y modo rescate. |
-| Actualización de uso (tarea diaria) | Copia a WHMCS el tráfico del mes y los límites de tráfico y disco. |
+| Actualización de uso (tarea diaria) | Copia a WHMCS el tráfico del periodo actual y los límites de tráfico y disco. |
 
 **Detalles importantes:**
+- **Ciclo del tráfico = ciclo de facturación.** Al crear la VM, el módulo envía el día de la fecha de vencimiento
+  del servicio: el contador de tráfico se reinicia ese día cada mes. Si cambias la fecha de vencimiento en WHMCS,
+  cambia también el día en la página del servidor en el panel.
 - **Crear dos veces no duplica la VM.** Cada VM lleva el identificador `whmcs-<id del servicio>`, así que si
   WHMCS reintenta la creación, el panel devuelve la VM existente.
 - **Clientes que son administradores del panel:** su email no se usa para VMs de clientes (el módulo se niega).

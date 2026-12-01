@@ -121,7 +121,9 @@ class VM(Base):
     suspended: Mapped[bool] = mapped_column(default=False)
     suspend_reason: Mapped[str] = mapped_column(String(20), default="")  # admin | traffic
     throttled: Mapped[bool] = mapped_column(default=False)  # velocidad reducida por exceso de tráfico
-    traffic_override_month: Mapped[str] = mapped_column(String(7), default="")  # "2026-11": sin límite ese mes
+    traffic_override_month: Mapped[str] = mapped_column(String(7), default="")  # antiguo: "2026-11" sin límite ese mes
+    traffic_override_period: Mapped[str] = mapped_column(String(10), default="")  # ciclo sin límite (traffic.period_key)
+    billing_day: Mapped[int] = mapped_column(default=1)  # día del mes en que empieza su ciclo (tráfico)
     # últimos totales vistos en el agente (bytes); el panel acumula la diferencia
     traffic_in_seen: Mapped[int] = mapped_column(BigInteger, default=0)
     traffic_out_seen: Mapped[int] = mapped_column(BigInteger, default=0)

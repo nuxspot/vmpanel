@@ -117,6 +117,11 @@ class VMCreate(BaseModel):
     password: Optional[str] = Field(default=None, min_length=8)
     ssh_key: Optional[str] = None
     external_id: Optional[str] = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$")
+    billing_day: Optional[int] = Field(default=None, ge=1, le=31)  # None = según Ajustes (día 1 o el de alta)
+
+
+class BillingDay(BaseModel):
+    billing_day: int = Field(ge=1, le=31)
 
 
 class VMAction(BaseModel):
@@ -175,6 +180,7 @@ class SettingsIn(BaseModel):
     audit_days: str = Field(default="365", pattern=r"^[0-9]{1,5}$")
     backup_format: str = Field(default="incremental", pattern=r"^(incremental|full)$")
     backup_download: bool = True
+    billing_cycle: str = Field(default="calendar", pattern=r"^(calendar|creation)$")
 
 
 class TestEmail(BaseModel):

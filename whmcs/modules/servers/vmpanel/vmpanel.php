@@ -179,6 +179,24 @@ function vmpanel_panelUser(array $params): int
 }
 
 // ---------------------------------------------------------------- ciclo de vida
+/** Día del mes de la próxima fecha de vencimiento del servicio (o de su alta); null si no tiene (gratuito). */
+function vmpanel_billingDay(array $params)
+{
+    if (!isset($params['model'])) {
+        return null;
+    }
+    foreach (['nextduedate', 'regdate'] as $field) {
+        $value = (string) ($params['model']->$field ?? '');
+        if ($value !== '' && strpos($value, '0000-00-00') !== 0) {
+            $ts = strtotime($value);
+            if ($ts !== false) {
+                return (int) date('j', $ts);
+            }
+        }
+    }
+    return null;
+}
+
 function vmpanel_CreateAccount(array $params)
 {
     return vmpanel_run(function () use ($params) {
@@ -200,6 +218,10 @@ function vmpanel_CreateAccount(array $params)
         ];
         if ((int) $params['configoption3']) {
             $body['node_id'] = (int) $params['configoption3'];
+        }
+        $billingDay = vmpanel_billingDay($params);
+        if ($billingDay) {
+            $body['billing_day'] = $billingDay;  // el tráfico se reinicia el mismo día que se factura
         }
         if (!empty($params['customfields']['SSH key'])) {
             $body['ssh_key'] = $params['customfields']['SSH key'];

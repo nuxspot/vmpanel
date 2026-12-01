@@ -59,6 +59,12 @@ const vmBadges = (v) => (v.suspended ? badge("suspended", "", v.suspend_reason =
   + (v.throttled ? " " + badge("pending", "", "velocidad limitada") : "");
 const MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
 const monthName = (key) => { const [y, m] = key.split("-").map(Number); return `${MONTHS[m - 1]} ${y}`; };
+// "2026-11-15" -> "15 nov" (con año si no es el actual)
+const fmtDay = (iso, year = false) => new Date(iso + "T00:00:00").toLocaleDateString(LOCALE,
+  { day: "numeric", month: "short", ...(year || Number(iso.slice(0, 4)) !== new Date().getFullYear() ? { year: "numeric" } : {}) });
+// título de un ciclo de tráfico: el mes natural si empieza el día 1; si no, sus fechas
+const periodName = (t) => t.billing_day === 1 ? monthName(t.period_start.slice(0, 7))
+  : `${fmtDay(t.period_start)} – ${fmtDay(t.period_end)}`;
 const fmtGB = (b) => (b >= 1024 ** 4 ? (b / 1024 ** 4).toFixed(2) + " TB" : (b / 1024 ** 3).toFixed(b >= 100 * 1024 ** 3 ? 0 : 1) + " GB");
 
 // Barras apiladas por día (entrada abajo, salida arriba). Un solo eje, rejilla tenue, tooltip por día.
@@ -595,17 +601,19 @@ async function viewVM(id) {
     const el = $("#traffic"); if (!el) return;
     const pct = t.percent;
     const cls = pct == null ? "" : pct >= 100 ? "over" : pct >= 80 ? "warn" : "";
-    const actionTxt = { throttle: `la velocidad se reducirá a ${t.throttle_mbps} Mbit/s hasta fin de mes`,
-      suspend: "el servidor se suspenderá hasta fin de mes", none: "no se aplica ninguna restricción" }[t.action];
+    const reset = fmtDay(t.resets_on);
+    const actionTxt = { throttle: `la velocidad se reducirá a ${t.throttle_mbps} Mbit/s hasta el ${reset}`,
+      suspend: `el servidor se suspenderá hasta el ${reset}`, none: "no se aplica ninguna restricción" }[t.action];
     let notice = "";
-    if (t.suspended_traffic) notice = `<div class="notice err">⛔ Servidor suspendido por superar el tráfico mensual. Se reactivará automáticamente el día 1.</div>`;
-    else if (t.throttled) notice = `<div class="notice">⚠ Has superado el tráfico del mes: la velocidad está limitada a ${t.throttle_mbps} Mbit/s hasta el día 1.</div>`;
-    else if (t.exempt) notice = `<div class="notice">ℹ Sin límite de tráfico este mes (excepción del administrador).</div>`;
-    else if (pct != null && pct >= 100) notice = `<div class="notice err">⚠ Has superado el tráfico del mes (${pct}%). ${t.action === "none"
+    if (t.suspended_traffic) notice = `<div class="notice err">⛔ Servidor suspendido por superar el tráfico del periodo. Se reactivará automáticamente el ${reset}.</div>`;
+    else if (t.throttled) notice = `<div class="notice">⚠ Has superado el tráfico del periodo: la velocidad está limitada a ${t.throttle_mbps} Mbit/s hasta el ${reset}.</div>`;
+    else if (t.exempt) notice = `<div class="notice">ℹ Sin límite de tráfico en este periodo (excepción del administrador).</div>`;
+    else if (pct != null && pct >= 100) notice = `<div class="notice err">⚠ Has superado el tráfico del periodo (${pct}%). ${t.action === "none"
       ? "Tu plan no aplica restricciones." : "En breve " + actionTxt + "."}</div>`;
-    else if (pct != null && pct >= 80) notice = `<div class="notice">⚠ Has usado el ${pct}% del tráfico del mes. Al llegar al 100% ${actionTxt}.</div>`;
-    const hist = t.history.filter((h) => h.used > 0 || h.month === t.month);
-    el.innerHTML = `<div class="row between"><h2 style="margin:0">Tráfico de ${monthName(t.month)}</h2>
+    else if (pct != null && pct >= 80) notice = `<div class="notice">⚠ Has usado el ${pct}% del tráfico del periodo. Al llegar al 100% ${actionTxt}.</div>`;
+    const hist = t.history.filter((h) => h.used > 0 || h.start === t.period_start);
+    const histName = (h) => t.billing_day === 1 ? monthName(h.month) : `desde el ${fmtDay(h.start, true)}`;
+    el.innerHTML = `<div class="row between"><h2 style="margin:0">Tráfico · ${periodName(t)}</h2>
         <div class="legend"><span><i style="background:var(--series-in)"></i>Entrada</span><span><i style="background:var(--series-out)"></i>Salida</span></div></div>
       <div class="traffic-grid">
         <div>
@@ -613,27 +621,42 @@ async function viewVM(id) {
           ${t.limit ? `<div class="bar lg"><i class="${cls}" style="width:${Math.min(100, pct)}%"></i></div><div class="muted">${pct}% usado</div>` : ""}
           <div class="kv" style="grid-template-columns:auto 1fr;margin-top:12px;font-size:13px">
             <div>Entrada</div><div>${fmtBytes(t.in)}</div><div>Salida</div><div>${fmtBytes(t.out)}</div>
-            <div>Cuenta</div><div>${t.count_mode === "out" ? "solo salida" : "entrada + salida"}</div></div>
+            <div>Cuenta</div><div>${t.count_mode === "out" ? "solo salida" : "entrada + salida"}</div>
+            <div>Se reinicia</div><div>el ${fmtDay(t.resets_on, true)} <span class="muted">(día ${t.billing_day} de cada mes)</span>
+              ${ME.is_admin ? `<button class="btn sm" id="t-cycle" style="margin-left:4px">Cambiar</button>` : ""}</div></div>
           ${notice}
-          ${ME.is_admin ? `<div class="row" style="margin-top:12px"><button class="btn sm" id="t-reset">Poner a cero este mes</button>
-            <button class="btn sm" id="t-exempt">${t.exempt ? "Restaurar límite" : "Sin límite este mes"}</button></div>` : ""}
+          ${ME.is_admin ? `<div class="row" style="margin-top:12px"><button class="btn sm" id="t-reset">Poner a cero este periodo</button>
+            <button class="btn sm" id="t-exempt">${t.exempt ? "Restaurar límite" : "Sin límite este periodo"}</button></div>` : ""}
         </div>
         <div>${trafficChart(t.days)}
           <div class="row between" style="margin-top:8px"><span class="muted" style="font-size:12px">Por día (UTC)</span>
           <button class="btn sm" id="t-table">${showTable ? "Ocultar tabla" : "Ver tabla"}</button></div>
           <div id="t-tablewrap" class="${showTable ? "" : "hidden"}" style="margin-top:8px"><div class="table-wrap"><table>
-            <thead><tr><th>Mes</th><th>Entrada</th><th>Salida</th><th>Contabilizado</th></tr></thead><tbody>
-            ${hist.map((h) => `<tr><td>${monthName(h.month)}</td><td>${fmtBytes(h.in)}</td><td>${fmtBytes(h.out)}</td><td><b>${fmtGB(h.used)}</b></td></tr>`).join("")}
+            <thead><tr><th>Periodo</th><th>Entrada</th><th>Salida</th><th>Contabilizado</th></tr></thead><tbody>
+            ${hist.map((h) => `<tr><td>${histName(h)}</td><td>${fmtBytes(h.in)}</td><td>${fmtBytes(h.out)}</td><td><b>${fmtGB(h.used)}</b></td></tr>`).join("")}
             </tbody></table></div>
             <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Día</th><th>Entrada</th><th>Salida</th></tr></thead><tbody>
-            ${t.days.filter((d) => !d.future).map((d) => `<tr><td>${Number(d.day.slice(8))}</td><td>${fmtBytes(d.in)}</td><td>${fmtBytes(d.out)}</td></tr>`).join("")}
+            ${t.days.filter((d) => !d.future).map((d) => `<tr><td>${fmtDay(d.day)}</td><td>${fmtBytes(d.in)}</td><td>${fmtBytes(d.out)}</td></tr>`).join("")}
             </tbody></table></div></div>
         </div>
       </div>`;
     bindChartTips(el, t.days);
     $("#t-table").onclick = () => { showTable = !showTable; loadTraffic(); };
     if (ME.is_admin) {
-      $("#t-reset").onclick = () => confirmBox("Se pondrá a cero el tráfico de este mes y se quitará la limitación si la había.", async () => {
+      $("#t-cycle").onclick = () => {
+        const box = modal(`<h2>Ciclo de tráfico</h2><form id="cyc"><p class="muted" style="margin-top:0">Día del mes en que se reinicia el contador
+          (normalmente el de la fecha de facturación). Si un mes no tiene ese día, se usa el último del mes.</p>
+          ${field({ name: "billing_day", label: "Día (1-31)", type: "number" }, t.billing_day)}
+          <div class="row" style="justify-content:flex-end;margin-top:14px"><button type="button" class="btn" data-no>Cancelar</button>
+          <button class="btn primary">Guardar</button></div></form>`);
+        box.querySelector("[data-no]").onclick = closeModal;
+        box.querySelector("#cyc").onsubmit = async (e) => {
+          e.preventDefault();
+          try { await api("PUT", `/admin/vms/${id}/billing-day`, { billing_day: Number(formData(e.target).billing_day) }); closeModal(); toast("Ciclo cambiado"); vm = await api("GET", `/vms/${id}`); render(); }
+          catch (err) { toast(err.message, true); }
+        };
+      };
+      $("#t-reset").onclick = () => confirmBox("Se pondrá a cero el tráfico de este periodo y se quitará la limitación si la había.", async () => {
         await api("POST", `/admin/vms/${id}/traffic/reset`); vm = await api("GET", `/vms/${id}`); render(); });
       $("#t-exempt").onclick = async () => {
         await api("POST", `/admin/vms/${id}/traffic/exempt?exempt=${!t.exempt}`); vm = await api("GET", `/vms/${id}`); render(); };
@@ -953,24 +976,26 @@ async function viewTraffic() {
   const over = r.items.filter((v) => v.percent != null && v.percent >= 100).length;
   const near = r.items.filter((v) => v.percent != null && v.percent >= 80 && v.percent < 100).length;
   const stat = (k, v) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`;
-  shell("/admin/traffic", `<h1>Tráfico de ${monthName(r.month)}</h1>
+  shell("/admin/traffic", `<h1>Tráfico del periodo actual</h1>
     <div class="grid">${stat("Tráfico total", fmtGB(total))}${stat("Por encima del límite", over)}${stat("Por encima del 80%", near)}
       ${stat("Se contabiliza", r.count_mode === "out" ? "Salida" : "Entrada + salida")}</div>
     <div class="card">${r.items.length ? `<div class="table-wrap"><table><thead><tr><th>Servidor</th><th>Cliente</th><th>Entrada</th><th>Salida</th>
-      <th style="min-width:180px">Uso del mes</th><th>Estado</th><th></th></tr></thead><tbody>
+      <th style="min-width:180px">Uso del periodo</th><th>Se reinicia</th><th>Estado</th><th></th></tr></thead><tbody>
     ${r.items.map((v) => {
       const cls = v.percent == null ? "" : v.percent >= 100 ? "over" : v.percent >= 80 ? "warn" : "";
       const state = v.suspended_traffic ? badge("error", "", "suspendido") : v.throttled ? badge("pending", "", "limitado")
-        : v.exempt ? badge("stopped", "", "sin límite este mes") : "";
+        : v.exempt ? badge("stopped", "", "sin límite este periodo") : "";
       return `<tr><td><a href="#/vm/${v.id}"><b>${esc(v.hostname)}</b></a><div class="muted" style="font-size:12px">${esc(v.node)}</div></td>
         <td>${esc(v.user)}</td><td>${fmtBytes(v.in)}</td><td>${fmtBytes(v.out)}</td>
         <td><b>${fmtGB(v.used)}</b> <span class="muted">${v.limit ? "/ " + fmtGB(v.limit) + " · " + v.percent + "%" : "· sin límite"}</span>
           ${v.limit ? `<div class="bar"><i class="${cls}" style="width:${Math.min(100, v.percent)}%"></i></div>` : ""}</td>
+        <td style="white-space:nowrap">${fmtDay(v.resets_on)}<div class="muted" style="font-size:12px">día ${v.billing_day}</div></td>
         <td>${state}</td><td style="text-align:right"><button class="btn sm" data-reset="${v.id}" ${v.used ? "" : "disabled"}>Poner a cero</button></td></tr>`;
     }).join("")}</tbody></table></div>` : `<div class="empty">Sin servidores.</div>`}</div>
-    <div class="card muted">Los contadores se leen de los nodos cada pocos minutos. El mes se cuenta del día 1 al último día (UTC);
-      el día 1 se levantan automáticamente las limitaciones y suspensiones por tráfico.</div>`);
-  document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => confirmBox("¿Poner a cero el tráfico de este mes?", async () => {
+    <div class="card muted">Los contadores se leen de los nodos cada pocos minutos. Cada servidor tiene su ciclo: del día de su
+      ciclo (1 = mes natural) al anterior del mes siguiente, en UTC. Al empezar el ciclo nuevo se levantan automáticamente las
+      limitaciones y suspensiones por tráfico. El ciclo de cada servidor se cambia en su página.</div>`);
+  document.querySelectorAll("[data-reset]").forEach((b) => (b.onclick = () => confirmBox("¿Poner a cero el tráfico de su periodo actual?", async () => {
     await api("POST", `/admin/vms/${b.dataset.reset}/traffic/reset`); toast("Tráfico reiniciado"); route(); })));
   timers.push(setTimeout(route, 60000));
 }
@@ -1149,6 +1174,10 @@ async function viewSettings() {
       <div class="form-grid">${field({ name: "backup_format", label: "Formato de los backups nuevos", options: [
         { value: "incremental", label: "Incremental (solo los cambios; recomendado)" }, { value: "full", label: "Completo (un qcow2 comprimido por backup)" }] }, s.backup_format)}</div>
       ${field({ name: "backup_download", label: "Los clientes pueden descargar sus backups", type: "checkbox" }, bool(s.backup_download))}
+      <h2 style="margin-top:20px">Ciclo del tráfico</h2>
+      <div class="form-grid">${field({ name: "billing_cycle", label: "Servidores nuevos", options: [
+        { value: "calendar", label: "Mes natural (se reinicia el día 1)" }, { value: "creation", label: "Desde el día de alta de cada servidor" }] }, s.billing_cycle)}</div>
+      <p class="muted" style="margin:4px 0 0">Los existentes conservan el suyo (se cambia en la página de cada servidor). El módulo de WHMCS usa la fecha de facturación del servicio.</p>
       <h2 style="margin-top:20px">Registro de auditoría</h2>
       <div class="form-grid">${field({ name: "audit_days", label: "Días que se conserva (0 = siempre)" }, s.audit_days)}</div>
       <div class="row" style="margin-top:18px"><button class="btn primary">Guardar</button></div></form></div>

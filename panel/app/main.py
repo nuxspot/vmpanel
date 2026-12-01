@@ -26,7 +26,7 @@ from .schemas import (ChangePassword, IPMacIn, IsoIn, MountIso, RescueIn, RootPa
                       StorageIn, TemplateIn, TestEmail, UserIn, VMAction, VMCreate, VMHostname, VMReinstall)
 from . import totp
 from .models import ApiKey, AuditLog
-from .schemas import ApiKeyIn, PasswordConfirm, TwoFactorDisable, TwoFactorEnable
+from .schemas import ApiKeyIn, BillingDay, PasswordConfirm, TwoFactorDisable, TwoFactorEnable
 from .security import (COOKIE, admin_user, current_user, hash_password, login_limiter, make_session,
                        new_api_key, user_from_token, verify_password)
 
@@ -92,6 +92,7 @@ def iso(dt):
 def vm_out(vm: VM, admin=False):
     d = {"id": vm.id, "uuid": vm.uuid, "hostname": vm.hostname, "status": vm.status,
          "suspended": vm.suspended, "suspend_reason": vm.suspend_reason, "throttled": vm.throttled,
+         "billing_day": vm.billing_day,
          "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
          "plan": vm.plan.name if vm.plan else None, "os": vm.template.name if vm.template else None,
@@ -1552,7 +1553,8 @@ def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_u
     mac = ip.mac if ip and ip.mac else "52:54:00:%02x:%02x:%02x" % tuple(secrets.token_bytes(3))
     if ip and ip.mac:
         ensure_mac_not_live(db, ip.mac)
-    vm = VM(uuid=str(uuidlib.uuid4()), hostname=body.hostname, user_id=owner.id, node_id=node.id,
+    billing_day = body.billing_day or (traffic.today().day if notify.get_settings(db)["billing_cycle"] == "creation" else 1)
+    vm = VM(uuid=str(uuidlib.uuid4()), hostname=body.hostname, user_id=owner.id, node_id=node.id, billing_day=billing_day,
             plan_id=plan.id, template_id=tpl.id, mac=mac, vcpus=plan.vcpus, ram_mb=plan.ram_mb, external_id=body.external_id,
             disk_gb=plan.disk_gb, net_speed_mbps=plan.net_speed_mbps, cpu_percent=plan.cpu_percent,
             status="creating")
@@ -1723,7 +1725,7 @@ def admin_unsuspend(vm_id: int, me: User = Depends(admin_user), db: Session = De
     vm = get_or_404(db, VM, vm_id)
     if vm.suspend_reason == "traffic":
         # reactivar a mano una VM suspendida por tráfico: sin límite el resto del mes
-        vm.traffic_override_month = traffic.month_key()
+        traffic.set_exempt(vm, True)
     vm.suspended, vm.suspend_reason = False, ""
     new_task(db, vm, me, "unsuspend").status = "done"
     db.commit()
@@ -1732,13 +1734,16 @@ def admin_unsuspend(vm_id: int, me: User = Depends(admin_user), db: Session = De
 
 # ---- tráfico ----
 def traffic_summary(db, vm: VM) -> dict:
-    in_b, out_b = traffic.month_usage(db, [vm.id]).get(vm.id, (0, 0))
+    start, end = traffic.vm_period(vm)
+    in_b, out_b = traffic.range_usage(db, [vm.id], start, end).get(vm.id, (0, 0))
     limit = traffic.limit_bytes(vm)
     used = traffic.counted(in_b, out_b)
     return {"in": in_b, "out": out_b, "used": used, "limit": limit,
             "percent": round(used / limit * 100, 1) if limit else None,
+            "billing_day": vm.billing_day, "period_start": start.isoformat(),
+            "period_end": (end - timedelta(days=1)).isoformat(), "resets_on": end.isoformat(),
             "throttled": vm.throttled, "suspended_traffic": vm.suspend_reason == "traffic",
-            "exempt": vm.traffic_override_month == traffic.month_key(),
+            "exempt": traffic.is_exempt(vm, start),
             "action": vm.plan.overage_action if vm.plan else "none",
             "throttle_mbps": vm.plan.throttle_mbps if vm.plan else 0}
 
@@ -1746,48 +1751,51 @@ def traffic_summary(db, vm: VM) -> dict:
 @app.get("/api/vms/{vm_id}/traffic")
 def vm_traffic(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
-    start = traffic.month_start()
+    start, end = traffic.vm_period(vm)
     rows = {r.day: r for r in db.scalars(select(TrafficDaily).where(
-        TrafficDaily.vm_id == vm.id, TrafficDaily.day >= start, TrafficDaily.day < traffic.next_month(start)))}
+        TrafficDaily.vm_id == vm.id, TrafficDaily.day >= start, TrafficDaily.day < end))}
     days = []
     d = start
-    while d < traffic.next_month(start):
+    while d < end:
         r = rows.get(d)
         days.append({"day": d.isoformat(), "in": r.in_bytes if r else 0, "out": r.out_bytes if r else 0,
                      "future": d > traffic.today()})
         d = date.fromordinal(d.toordinal() + 1)
-    history, m = [], start
+    history, s = [], start  # los últimos 6 ciclos (el actual incluido)
     for _ in range(6):
-        i, o = traffic.month_usage(db, [vm.id], m).get(vm.id, (0, 0))
-        history.append({"month": m.strftime("%Y-%m"), "in": i, "out": o, "used": traffic.counted(i, o)})
-        m = (m.replace(day=1) - timedelta(days=1)).replace(day=1)
-    return {"month": traffic.month_key(), "count_mode": config.TRAFFIC_COUNT,
+        e = traffic.vm_period(vm, s)[1]
+        i, o = traffic.range_usage(db, [vm.id], s, e).get(vm.id, (0, 0))
+        history.append({"month": s.strftime("%Y-%m"), "start": s.isoformat(), "in": i, "out": o,
+                        "used": traffic.counted(i, o)})
+        s = traffic.vm_period(vm, s - timedelta(days=1))[0]
+    return {"month": traffic.period_key(start), "count_mode": config.TRAFFIC_COUNT,
             **traffic_summary(db, vm), "days": days, "history": history}
 
 
 @app.get("/api/admin/traffic", dependencies=admin)
 def admin_traffic(db: Session = Depends(get_db)):
     vms = list(db.scalars(select(VM)))
-    usage = traffic.month_usage(db, [v.id for v in vms])
+    usage = traffic.usage(db, vms)
     out = []
     for vm in vms:
         i, o = usage.get(vm.id, (0, 0))
+        start, end = traffic.vm_period(vm)
         limit = traffic.limit_bytes(vm)
         used = traffic.counted(i, o)
         out.append({"id": vm.id, "hostname": vm.hostname, "user": vm.user.email, "node": vm.node.name,
                     "in": i, "out": o, "used": used, "limit": limit,
                     "percent": round(used / limit * 100, 1) if limit else None, "throttled": vm.throttled,
-                    "suspended_traffic": vm.suspend_reason == "traffic",
-                    "exempt": vm.traffic_override_month == traffic.month_key()})
+                    "suspended_traffic": vm.suspend_reason == "traffic", "billing_day": vm.billing_day,
+                    "resets_on": end.isoformat(), "exempt": traffic.is_exempt(vm, start)})
     out.sort(key=lambda r: r["used"], reverse=True)
     return {"month": traffic.month_key(), "count_mode": config.TRAFFIC_COUNT, "items": out}
 
 
 @app.post("/api/admin/vms/{vm_id}/traffic/reset")
 def admin_traffic_reset(vm_id: int, me: User = Depends(admin_user), db: Session = Depends(get_db)):
-    """Pone a cero el tráfico del mes actual (y levanta la limitación si la había)."""
+    """Pone a cero el tráfico del ciclo actual (y levanta la limitación si la había)."""
     vm = get_or_404(db, VM, vm_id)
-    start = traffic.month_start()
+    start = traffic.vm_period(vm)[0]
     for r in db.scalars(select(TrafficDaily).where(TrafficDaily.vm_id == vm.id, TrafficDaily.day >= start)):
         db.delete(r)
     new_task(db, vm, me, "traffic-reset").status = "done"
@@ -1796,12 +1804,29 @@ def admin_traffic_reset(vm_id: int, me: User = Depends(admin_user), db: Session 
     return traffic_summary(db, vm)
 
 
+@app.put("/api/admin/vms/{vm_id}/billing-day")
+def admin_billing_day(vm_id: int, body: BillingDay, me: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Cambia el día en que empieza el ciclo de tráfico de la VM (p. ej. el de su fecha de facturación)."""
+    vm = get_or_404(db, VM, vm_id)
+    old = vm.billing_day
+    if body.billing_day != old:
+        exempt = traffic.is_exempt(vm)
+        vm.billing_day = body.billing_day
+        if exempt:  # la exención era para el ciclo en curso: se mantiene en el ciclo nuevo
+            traffic.set_exempt(vm, True)
+        t = new_task(db, vm, me, "billing-day")
+        t.status, t.message = "done", f"ciclo de tráfico: día {old} → día {body.billing_day}"
+        db.commit()
+        traffic.enforce(db, vm)
+    return traffic_summary(db, vm)
+
+
 @app.post("/api/admin/vms/{vm_id}/traffic/exempt")
 def admin_traffic_exempt(vm_id: int, exempt: bool = True, me: User = Depends(admin_user),
                          db: Session = Depends(get_db)):
-    """Quita (o vuelve a poner) el límite de tráfico a esta VM durante el mes actual."""
+    """Quita (o vuelve a poner) el límite de tráfico a esta VM durante el ciclo actual."""
     vm = get_or_404(db, VM, vm_id)
-    vm.traffic_override_month = traffic.month_key() if exempt else ""
+    traffic.set_exempt(vm, exempt)
     new_task(db, vm, me, "traffic-exempt" if exempt else "traffic-unexempt").status = "done"
     db.commit()
     traffic.enforce(db, vm)

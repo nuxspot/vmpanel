@@ -464,14 +464,24 @@ Proxmox y Virtualizor, y quien controla el nodo ya controla la VM igualmente (su
   reinicie. El panel recoge esos totales cada `VMPANEL_TRAFFIC_INTERVAL` segundos (5 minutos por defecto) y los guarda por día.
 - **Qué se cuenta.** Por defecto, entrada + salida desde el punto de vista de la VM. Con `VMPANEL_TRAFFIC_COUNT=out`
   solo cuenta la salida.
-- **Periodo.** Mes natural en UTC, del día 1 al último día del mes.
+- **Periodo (ciclo de facturación).** Cada servidor tiene su día de ciclo: el tráfico se cuenta desde ese día de
+  un mes hasta el anterior del mes siguiente (UTC). Con el día 1 es el mes natural. Si un mes no tiene ese día, se
+  usa el último del mes (un ciclo del día 31 empieza el 28/29 de febrero, el 30 de abril…).
+  - En **Ajustes → Ciclo del tráfico** se elige el de los servidores nuevos: mes natural (día 1) o desde el día de
+    alta de cada uno. Los que ya existen conservan el día 1 (como hasta ahora).
+  - El módulo de WHMCS lo fija con la **fecha de vencimiento** del servicio, para que el tráfico se reinicie el mismo
+    día que se factura. La API acepta `billing_day` al crear una VM.
+  - El administrador lo cambia en la página del servidor (**Tráfico → Se reinicia → Cambiar**). El ciclo actual pasa a
+    ser el del día nuevo; si el servidor tenía «sin límite este periodo», lo conserva.
+  - El cliente ve las fechas de su periodo, cuándo se reinicia y el historial por periodos; los avisos por email
+    indican hasta qué día dura la limitación.
 - **Límite.** Es el campo `bandwidth_gb` del plan (0 = ilimitado). Al superarlo se aplica `overage_action`:
   - `throttle`: baja la velocidad a `throttle_mbps` en caliente y la mantiene aunque se reinstale.
   - `suspend`: apaga la VM y la marca como suspendida por tráfico.
   - `none`: solo informa.
-- **Al empezar el mes**, o al poner a cero el tráfico, subir el límite del plan o marcar la VM como
-  "sin límite este mes", el panel devuelve la velocidad normal y reactiva las VMs suspendidas por tráfico.
-  Si un administrador reactiva a mano una VM suspendida por tráfico, queda sin límite el resto de ese mes.
+- **Al empezar el ciclo nuevo**, o al poner a cero el tráfico, subir el límite del plan o marcar la VM como
+  "sin límite este periodo", el panel devuelve la velocidad normal y reactiva las VMs suspendidas por tráfico.
+  Si un administrador reactiva a mano una VM suspendida por tráfico, queda sin límite el resto de ese periodo.
 - **Al actualizar desde una versión anterior:** `bandwidth_gb` era informativo y ahora se aplica, con
   `throttle` por defecto. Revisa tus planes.
 
@@ -551,7 +561,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Backups incrementales (deduplicados por bloques) y descarga de backups por el cliente.
 - [x] Almacenamiento LVM (thin o normal) y ZFS, además de qcow2.
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
-- [ ] Ciclo de facturación por VM (ahora es el mes natural).
+- [x] Ciclo de facturación por VM (el tráfico se reinicia el día de facturación de cada servidor).
 - [x] MAC virtual por IP (Hetzner, OVH…).
 - [x] Modo de red enrutado sin bridge (IPv4 e IPv6).
 - [x] Aplicar cambios de IP o MAC sin reinstalar la VM, y cambiar la contraseña de root (agente de QEMU).

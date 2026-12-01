@@ -1,9 +1,13 @@
 """Contador de tráfico mensual: recoge los totales de los agentes, los guarda por día
-y aplica la acción del plan (limitar velocidad o suspender) al superar el límite."""
+y aplica la acción del plan (limitar velocidad o suspender) al superar el límite.
+
+Cada VM tiene su ciclo de facturación (vm.billing_day): el tráfico se cuenta desde ese día de un mes hasta el
+mismo día del siguiente (si el mes no tiene ese día, el último del mes: el 31 cae el 28/29 de febrero)."""
+import calendar
 import logging
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 
@@ -32,6 +36,63 @@ def month_key(d: date | None = None) -> str:
     return (d or today()).strftime("%Y-%m")
 
 
+def anchor(year: int, month: int, day: int) -> date:
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
+def prev_month(d: date) -> date:
+    return d.replace(year=d.year - 1, month=12, day=1) if d.month == 1 else d.replace(month=d.month - 1, day=1)
+
+
+def period(billing_day: int | None, d: date | None = None) -> tuple[date, date]:
+    """(inicio, fin) del ciclo que contiene el día d; fin es el inicio del siguiente (excluido)."""
+    d, day = d or today(), max(1, min(31, billing_day or 1))
+    start = anchor(d.year, d.month, day)
+    if d < start:
+        p = prev_month(d)
+        start = anchor(p.year, p.month, day)
+    n = next_month(start.replace(day=1))
+    return start, anchor(n.year, n.month, day)
+
+
+def vm_period(vm: VM, d: date | None = None) -> tuple[date, date]:
+    return period(vm.billing_day, d)
+
+
+def period_key(start: date) -> str:
+    """Identifica un ciclo. Los que empiezan el día 1 conservan el formato de mes ("2026-11")."""
+    return start.strftime("%Y-%m") if start.day == 1 else start.isoformat()
+
+
+def is_exempt(vm: VM, start: date | None = None) -> bool:
+    start = start or vm_period(vm)[0]
+    key = period_key(start)
+    return key in (vm.traffic_override_period, vm.traffic_override_month)
+
+
+def set_exempt(vm: VM, exempt: bool):
+    vm.traffic_override_period = period_key(vm_period(vm)[0]) if exempt else ""
+    vm.traffic_override_month = ""
+
+
+def range_usage(db, vm_ids, start: date, end: date) -> dict[int, tuple[int, int]]:
+    rows = db.execute(select(TrafficDaily.vm_id, func.sum(TrafficDaily.in_bytes), func.sum(TrafficDaily.out_bytes))
+                      .where(TrafficDaily.vm_id.in_(list(vm_ids)), TrafficDaily.day >= start, TrafficDaily.day < end)
+                      .group_by(TrafficDaily.vm_id))
+    return {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in rows}
+
+
+def usage(db, vms) -> dict[int, tuple[int, int]]:
+    """{vm_id: (in, out)} del ciclo actual de cada VM (una consulta por fecha de inicio distinta)."""
+    groups: dict[tuple[date, date], list[int]] = {}
+    for vm in vms:
+        groups.setdefault(vm_period(vm), []).append(vm.id)
+    out = {}
+    for (start, end), ids in groups.items():
+        out.update(range_usage(db, ids, start, end))
+    return out
+
+
 def counted(in_b: int, out_b: int) -> int:
     return out_b if config.TRAFFIC_COUNT == "out" else in_b + out_b
 
@@ -41,13 +102,9 @@ def limit_bytes(vm: VM) -> int:
 
 
 def month_usage(db, vm_ids, start: date | None = None) -> dict[int, tuple[int, int]]:
-    """{vm_id: (in, out)} del mes que empieza en `start` (por defecto el actual)."""
+    """{vm_id: (in, out)} del mes natural que empieza en `start` (por defecto el actual)."""
     start = start or month_start()
-    rows = db.execute(select(TrafficDaily.vm_id, func.sum(TrafficDaily.in_bytes), func.sum(TrafficDaily.out_bytes))
-                      .where(TrafficDaily.vm_id.in_(list(vm_ids)), TrafficDaily.day >= start,
-                             TrafficDaily.day < next_month(start))
-                      .group_by(TrafficDaily.vm_id))
-    return {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in rows}
+    return range_usage(db, vm_ids, start, next_month(start))
 
 
 # ---------------- recogida ----------------
@@ -110,13 +167,13 @@ def _log(db, vm, action, message):
 
 def enforce(db, only_vm: VM | None = None):
     vms = [only_vm] if only_vm else list(db.scalars(select(VM)))
-    usage = month_usage(db, [v.id for v in vms])
+    used_by = usage(db, vms)
     for vm in vms:
         if vm.status in BUSY:
             continue  # se reintenta en el siguiente ciclo
         limit = limit_bytes(vm)
-        used = counted(*usage.get(vm.id, (0, 0)))
-        exempt = vm.traffic_override_month == month_key()
+        used = counted(*used_by.get(vm.id, (0, 0)))
+        exempt = is_exempt(vm)
         over = bool(limit) and used >= limit and not exempt
         action = vm.plan.overage_action if vm.plan else "none"
         msg = f"{used / GB:.1f} GB de {limit / GB:.0f} GB" if limit else ""
@@ -132,7 +189,7 @@ def enforce(db, only_vm: VM | None = None):
                 vm.suspended, vm.suspend_reason, vm.status = True, "traffic", "stopped"
                 _log(db, vm, "traffic-suspend", f"suspendida por exceso de tráfico ({msg})")
             elif not over:
-                if vm.throttled:  # mes nuevo, reseteo, más límite o exención
+                if vm.throttled:  # ciclo nuevo, reseteo, más límite o exención
                     agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/netspeed", {"mbps": vm.net_speed_mbps})
                     vm.throttled = False
                     _log(db, vm, "traffic-restore", "velocidad de red restaurada")
@@ -146,19 +203,22 @@ def enforce(db, only_vm: VM | None = None):
 
 
 def warn_user(db, vm: VM, used: int, limit: int, action: str):
-    """Avisos al cliente al 80 % y al 100 % (una vez por mes y VM)."""
+    """Avisos al cliente al 80 % y al 100 % (una vez por ciclo y VM)."""
     pct = used / limit * 100
-    month = month_key()
-    detail = f"{vm.hostname} ha usado {used / GB:.1f} GB de {limit / GB:.0f} GB este mes ({pct:.0f} %)."
+    start, end = vm_period(vm)
+    month = period_key(start)
+    until = end.strftime("%d/%m")
+    detail = (f"{vm.hostname} ha usado {used / GB:.1f} GB de {limit / GB:.0f} GB en el periodo actual "
+              f"({start.strftime('%d/%m')}–{(end - timedelta(days=1)).strftime('%d/%m')}, {pct:.0f} %).")
     consequence = {
-        "throttle": f"la velocidad de red se reducirá a {vm.plan.throttle_mbps} Mbit/s hasta el día 1",
-        "suspend": "el servidor se suspenderá hasta el día 1",
+        "throttle": f"la velocidad de red se reducirá a {vm.plan.throttle_mbps} Mbit/s hasta el {until}",
+        "suspend": f"el servidor se suspenderá hasta el {until}",
         "none": "no se aplicará ninguna restricción",
     }.get(action, "")
     path = f"/#/vm/{vm.id}"
     if pct >= 100:
-        applied = {"throttle": f"La velocidad de red se ha reducido a {vm.plan.throttle_mbps} Mbit/s hasta el día 1.",
-                   "suspend": "El servidor se ha suspendido hasta el día 1.",
+        applied = {"throttle": f"La velocidad de red se ha reducido a {vm.plan.throttle_mbps} Mbit/s hasta el {until}.",
+                   "suspend": f"El servidor se ha suspendido hasta el {until}.",
                    "none": "Tu plan no aplica restricciones."}.get(action, "")
         notify.notify_user(db, vm.user, "traffic_100", f"Has superado el tráfico de {vm.hostname}",
                            f"{detail}\n\n{applied}", dedup=f"{vm.uuid}:{month}", path=path,
