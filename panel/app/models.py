@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -186,6 +186,46 @@ class TrafficDaily(Base):
     day: Mapped[date]
     in_bytes: Mapped[int] = mapped_column(BigInteger, default=0)   # recibido por la VM
     out_bytes: Mapped[int] = mapped_column(BigInteger, default=0)  # enviado por la VM
+
+
+class VMStat(Base):
+    """Un punto por VM y minuto (aprox.) para las gráficas. Tasas en bytes/s; CPU en % de sus vCPU.
+    Sin clave foránea a propósito: es una serie temporal y se limpia aparte (al borrar la VM y por antigüedad)."""
+    __tablename__ = "vm_stats"
+    __table_args__ = (Index("ix_vm_stats_vm_ts", "vm_id", "ts"),)
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    vm_id: Mapped[int]
+    ts: Mapped[datetime]
+    cpu: Mapped[float]
+    mem_mb: Mapped[int]
+    mem_total_mb: Mapped[int] = mapped_column(default=0)
+    disk_r: Mapped[int] = mapped_column(BigInteger, default=0)
+    disk_w: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_rx: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_tx: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
+class VMStatHourly(Base):
+    """Resumen por hora (media y máximo) de vm_stats: se conserva mucho más tiempo."""
+    __tablename__ = "vm_stats_hourly"
+    __table_args__ = (UniqueConstraint("vm_id", "hour"), Index("ix_vm_stats_hourly_vm_hour", "vm_id", "hour"))
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    vm_id: Mapped[int]
+    hour: Mapped[datetime]
+    samples: Mapped[int] = mapped_column(default=0)
+    cpu: Mapped[float]
+    cpu_max: Mapped[float]
+    mem_mb: Mapped[int]
+    mem_max_mb: Mapped[int]
+    mem_total_mb: Mapped[int] = mapped_column(default=0)
+    disk_r: Mapped[int] = mapped_column(BigInteger, default=0)
+    disk_r_max: Mapped[int] = mapped_column(BigInteger, default=0)
+    disk_w: Mapped[int] = mapped_column(BigInteger, default=0)
+    disk_w_max: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_rx: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_rx_max: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_tx: Mapped[int] = mapped_column(BigInteger, default=0)
+    net_tx_max: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
 class Snapshot(Base):

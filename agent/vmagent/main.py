@@ -156,6 +156,12 @@ async def health():
     return {**info, "live_migration": livemig.configured(), "live_capable": hasattr(driver, "live_migrate")}
 
 
+@app.get("/stats", dependencies=[Depends(auth)])
+async def all_stats():
+    """Contadores acumulados de todas las VMs encendidas (el panel calcula las tasas y guarda el histórico)."""
+    return await run_in_threadpool(_run, driver.all_stats)
+
+
 @app.get("/templates", dependencies=[Depends(auth)])
 async def templates():
     return await run_in_threadpool(driver.list_templates)

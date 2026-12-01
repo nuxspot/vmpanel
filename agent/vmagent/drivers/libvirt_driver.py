@@ -188,7 +188,7 @@ class LibvirtDriver:
       <listen type='address' address='{config.VNC_LISTEN}'/>
     </graphics>
     <video><model type='virtio'/></video>
-    <memballoon model='virtio'/>
+    <memballoon model='virtio'><stats period='10'/></memballoon>
     <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
   </devices>
 </domain>"""
@@ -782,6 +782,10 @@ class LibvirtDriver:
     # ---------- red enrutada ----------
     def _after_start(self, dom):
         """Tras encender una VM: si es enrutada, configurar su tap (gateway y ruta /32) al momento."""
+        try:  # memoria «en uso» vista desde dentro de la VM para las gráficas (también en VMs antiguas)
+            dom.setMemoryStatsPeriod(10, libvirt.VIR_DOMAIN_AFFECT_LIVE | libvirt.VIR_DOMAIN_AFFECT_CONFIG)
+        except (libvirt.libvirtError, AttributeError):
+            pass
         try:
             cfg = routing.routed_config(dom.XMLDesc(0))
             if cfg:
@@ -1136,6 +1140,38 @@ class LibvirtDriver:
         conn = self._conn()
         try:
             return self._vnc_port(self._dom(conn, uuid))
+        finally:
+            conn.close()
+
+    def all_stats(self) -> dict:
+        """Contadores acumulados de todas las VMs encendidas, en una sola llamada a libvirt (para las gráficas):
+        {uuid: {cpu_ns, vcpus, mem_used_mb, mem_total_mb, rd_bytes, wr_bytes, rx_bytes, tx_bytes}}."""
+        conn = self._conn()
+        try:
+            wanted = (libvirt.VIR_DOMAIN_STATS_CPU_TOTAL | libvirt.VIR_DOMAIN_STATS_BALLOON | libvirt.VIR_DOMAIN_STATS_VCPU
+                      | libvirt.VIR_DOMAIN_STATS_INTERFACE | libvirt.VIR_DOMAIN_STATS_BLOCK)
+            out = {}
+            for dom, st in conn.getAllDomainStats(wanted, libvirt.VIR_CONNECT_GET_ALL_DOMAINS_STATS_ACTIVE):
+                name = dom.name()
+                if not name.startswith("vm-"):
+                    continue
+                total_kb = st.get("balloon.current", 0)
+                if "balloon.available" in st and "balloon.unused" in st:  # lo que ve la VM (agente de balloon)
+                    used_kb = st["balloon.available"] - st["balloon.unused"]
+                else:
+                    used_kb = st.get("balloon.rss", 0)  # sin datos del invitado: memoria que ocupa en el host
+                rd = wr = rx = tx = 0
+                for i in range(st.get("block.count", 0)):
+                    if st.get(f"block.{i}.name", "").startswith("vd"):  # discos, no los CD
+                        rd += st.get(f"block.{i}.rd.bytes", 0)
+                        wr += st.get(f"block.{i}.wr.bytes", 0)
+                for i in range(st.get("net.count", 0)):
+                    rx += st.get(f"net.{i}.rx.bytes", 0)
+                    tx += st.get(f"net.{i}.tx.bytes", 0)
+                out[name[3:]] = {"cpu_ns": st.get("cpu.time", 0), "vcpus": st.get("vcpu.current", 1),
+                                 "mem_used_mb": max(0, used_kb) // 1024, "mem_total_mb": total_kb // 1024,
+                                 "rd_bytes": rd, "wr_bytes": wr, "rx_bytes": rx, "tx_bytes": tx}
+            return out
         finally:
             conn.close()
 

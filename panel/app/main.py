@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, audit, config, livemig, notify, rdns, tasks, traffic
+from . import agent_client, audit, config, livemig, notify, rdns, stats, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, IsoImage, Node, OSTemplate, Plan,
                      Snapshot, Task, TrafficDaily, User)
@@ -1930,6 +1930,15 @@ def traffic_summary(db, vm: VM) -> dict:
             "throttle_mbps": vm.plan.throttle_mbps if vm.plan else 0}
 
 
+@app.get("/api/vms/{vm_id}/stats/history")
+def vm_stats_history(vm_id: int, range: str = "24h", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Histórico para las gráficas: 1h, 6h, 24h (puntos de cada minuto) · 7d, 30d, 1y (resúmenes por hora)."""
+    vm = own_vm(db, vm_id, user)
+    if range not in stats.RANGES:
+        raise HTTPException(400, f"rango no válido: usa {', '.join(stats.RANGES)}")
+    return {**stats.history(db, vm.id, range), "vcpus": vm.vcpus, "interval": stats.INTERVAL}
+
+
 @app.get("/api/vms/{vm_id}/traffic")
 def vm_traffic(vm_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
@@ -2218,6 +2227,7 @@ tasks.start_workers()
 
 if config.TRAFFIC_INTERVAL > 0:
     traffic.start()
+stats.start()  # VMPANEL_STATS_INTERVAL=0 lo desactiva
 
 
 def audit_retention_loop():

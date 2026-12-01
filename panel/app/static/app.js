@@ -86,6 +86,99 @@ function trafficChart(days) {
   return `<div class="chart" role="img" aria-label="Tráfico diario del mes">${grid}<div class="baseline"></div><div class="cols">${cols}</div></div><div class="xaxis">${labels}</div>`;
 }
 
+// ---------------- gráficas de líneas (rendimiento) ----------------
+const PERF_RANGES = [["1h", "1 h"], ["6h", "6 h"], ["24h", "24 h"], ["7d", "7 días"], ["30d", "30 días"], ["1y", "1 año"]];
+const fmtRate = (b) => fmtBytes(Math.round(b)) + "/s";
+const fmtBits = (bytesPerSec) => {
+  const b = bytesPerSec * 8;
+  return b >= 1e9 ? (b / 1e9).toFixed(2) + " Gbit/s" : b >= 1e6 ? (b / 1e6).toFixed(1) + " Mbit/s" : b >= 1e3 ? (b / 1e3).toFixed(0) + " kbit/s" : Math.round(b) + " bit/s";
+};
+// techo «bonito» para 3 líneas de cuadrícula: 1, 2, 2.5 o 5 × 10^n por paso
+// unit: 1024 para bytes (se muestran en KB/MB/GB binarios), 1000 para bits, 1 para valores sin unidad
+function niceTop(max, unit = 1) {
+  if (!(max > 0)) return 1;
+  const raw = max / 3;
+  const u = unit > 1 ? unit ** Math.max(0, Math.floor(Math.log(raw) / Math.log(unit))) : 1;
+  const r = raw / u, pow = 10 ** Math.floor(Math.log10(r));
+  const v = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((x) => x >= r);
+  return (unit > 1 && v >= 1000 ? u * unit : v * u) * 3;  // «1000 KB» -> 1 MB
+}
+// cfg: { series: [{ key, label, color }], points: [{ t, ... }], from, to, step, top?, fmt, fmtAxis?, timeFmt, showMax? }
+function lineChart(cfg) {
+  if (!cfg.points.length) return `<div class="lc-empty">Sin datos en este periodo. Se recogen cada minuto mientras el servidor está encendido.</div>`;
+  const W = 1000, H = 1000, span = cfg.to - cfg.from;
+  const peak = Math.max(...cfg.points.flatMap((p) => cfg.series.map((s) => p[s.key])));
+  const top = cfg.top || (cfg.bits ? niceTop(peak * 8, 1000) / 8 : niceTop(peak, cfg.unit || 1));
+  cfg._top = top;
+  const X = (t) => ((t - cfg.from) / span) * W, Y = (v) => H - (Math.min(v, top) / top) * H;
+  const paths = cfg.series.map((s) => {
+    let d = "", prev = null;
+    for (const p of cfg.points) {  // hueco si faltan puntos (VM apagada): la línea se corta
+      d += `${prev === null || p.t - prev > cfg.step * 2.5 ? "M" : "L"}${X(p.t).toFixed(1)},${Y(p[s.key]).toFixed(1)}`;
+      prev = p.t;
+    }
+    return `<path d="${d}" style="stroke:${s.color}"/>`;
+  }).join("");
+  const fa = cfg.fmtAxis || cfg.fmt;
+  const grid = [1, 2, 3].map((i) => `<div class="gl" style="bottom:${(i / 3) * 100}%"><span>${esc(fa((top * i) / 3))}</span></div>`).join("");
+  const ticks = [0, 1 / 3, 2 / 3, 1].map((f) => `<span style="left:${f * 100}%">${esc(cfg.timeFmt(cfg.from + f * span))}</span>`).join("");
+  return `<div class="lc"><div class="lc-plot">${grid}<div class="base"></div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${paths}</svg>
+      <div class="lc-x hidden"></div>${cfg.series.map(() => `<div class="lc-dot hidden"></div>`).join("")}
+      <div class="lc-hover" tabindex="0" role="img" aria-label="${esc(cfg.aria || "")}"></div></div>
+    <div class="lc-axis">${ticks}</div></div>`;
+}
+function bindLineChart(root, cfg) {
+  const hov = root.querySelector(".lc-hover"); if (!hov) return;
+  const xl = root.querySelector(".lc-x"), dots = [...root.querySelectorAll(".lc-dot")];
+  let tip = document.querySelector(".tip");
+  if (!tip) { tip = document.createElement("div"); tip.className = "tip hidden"; document.body.appendChild(tip); }
+  const pts = cfg.points, span = cfg.to - cfg.from;
+  let idx = pts.length - 1;
+  const nearest = (t) => {  // búsqueda binaria del punto más cercano en el tiempo
+    let lo = 0, hi = pts.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (pts[m].t < t) lo = m + 1; else hi = m; }
+    return lo > 0 && Math.abs(pts[lo - 1].t - t) < Math.abs(pts[lo].t - t) ? lo - 1 : lo;
+  };
+  const show = (i, clientX, clientY) => {
+    idx = i; const p = pts[i]; const fx = (p.t - cfg.from) / span;
+    xl.classList.remove("hidden"); xl.style.left = `${fx * 100}%`;
+    cfg.series.forEach((s, k) => {
+      const d = dots[k]; d.classList.remove("hidden"); d.style.left = `${fx * 100}%`;
+      d.style.bottom = `${(Math.min(p[s.key], cfg._top) / cfg._top) * 100}%`; d.style.background = s.color;
+    });
+    tip.replaceChildren();  // texto con textContent: nunca HTML
+    const h = document.createElement("b"); h.textContent = cfg.tipTime(p.t); tip.appendChild(h);
+    for (const s of cfg.series) {
+      const row = document.createElement("div"); row.className = "row-v";
+      const key = document.createElement("i"); key.className = "line"; key.style.background = s.color;
+      const v = document.createElement("b"); v.textContent = cfg.fmt(p[s.key]);
+      const l = document.createElement("span");
+      l.textContent = s.label + (cfg.showMax && p[s.key + "_max"] > p[s.key] ? ` · máx ${cfg.fmt(p[s.key + "_max"])}` : "");
+      row.append(key, v, l); tip.appendChild(row);
+    }
+    tip.classList.remove("hidden");
+    const r = hov.getBoundingClientRect();
+    const x = clientX ?? r.left + fx * r.width, y = clientY ?? r.top + 10;
+    tip.style.left = Math.min(x + 14, window.innerWidth - tip.offsetWidth - 8) + "px";
+    tip.style.top = Math.max(8, y - tip.offsetHeight - 10) + "px";
+  };
+  const hide = () => { tip.classList.add("hidden"); xl.classList.add("hidden"); dots.forEach((d) => d.classList.add("hidden")); };
+  hov.onpointermove = (e) => {
+    const r = hov.getBoundingClientRect();
+    const t = cfg.from + ((e.clientX - r.left) / r.width) * span;
+    const i = nearest(t);
+    if (Math.abs(pts[i].t - t) > Math.max(cfg.step * 2, span / 60)) return hide();  // sin datos ahí
+    show(i, e.clientX, e.clientY);
+  };
+  hov.onpointerleave = hide; hov.onblur = hide;
+  hov.onfocus = () => show(idx);
+  hov.onkeydown = (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); show(Math.max(0, Math.min(pts.length - 1, idx + (e.key === "ArrowLeft" ? -1 : 1)))); }
+    if (e.key === "Escape") hide();
+  };
+}
+
 function bindChartTips(root, days) {
   let tip = document.querySelector(".tip");
   if (!tip) { tip = document.createElement("div"); tip.className = "tip hidden"; document.body.appendChild(tip); }
@@ -338,6 +431,10 @@ async function viewVM(id) {
         <button class="btn sm" id="rescue-exit" ${busy() ? "disabled" : ""} style="margin-left:8px">Salir del modo rescate</button></div>` : ""}
       <div class="grid" id="stats">${["CPU", "RAM", "Disco (lectura / escritura)", "Red (RX / TX)"].map((k) => `<div class="stat"><div class="k">${k}</div><div class="v">—</div></div>`).join("")}</div>
       <div class="card" id="traffic"><h2>Tráfico</h2><div class="muted">Cargando…</div></div>
+      <div class="card" id="perf"><div class="perf-head"><h2 style="margin:0">Rendimiento</h2>
+        <div class="perf-ranges" role="group" aria-label="Periodo">${PERF_RANGES.map(([k, l]) => `<button class="btn sm" data-range="${k}">${l}</button>`).join("")}
+          <button class="btn sm" id="perf-table">Ver tabla</button></div></div>
+        <div id="perf-body" class="muted" style="margin-top:12px">Cargando…</div></div>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><h2>Información</h2><div class="kv">
           <div>IPv4</div><div class="mono">${esc(vm.ipv4 || "—")}${vm.gateway ? `<div class="muted" style="font-size:12px">gateway ${esc(vm.gateway)}</div>` : ""}</div>
@@ -525,7 +622,9 @@ async function viewVM(id) {
     if (rx) rx.onclick = () => confirmBox("La VM se apagará y arrancará de nuevo desde su disco. Se borra el sistema de rescate.", async () => {
       await api("DELETE", `/vms/${id}/rescue`); toast("Saliendo del modo rescate…"); vm = await api("GET", `/vms/${id}`); render(); }, false);
     loadGuest();
-    loadTasks(); loadStats(); refreshLists(); loadTraffic(); loadIps();
+    loadTasks(); loadStats(); refreshLists(); loadTraffic(); loadIps(); loadPerf();
+    document.querySelectorAll("[data-range]").forEach((x) => (x.onclick = () => { perfRange = x.dataset.range; try { localStorage.setItem("perfRange", perfRange); } catch { /* sin almacenamiento */ } loadPerf(); }));
+    $("#perf-table").onclick = () => { perfTable = !perfTable; loadPerf(); };
   };
 
   const rowBtns = (it, readyActions) => it.status === "ready" ? readyActions
@@ -612,6 +711,47 @@ async function viewVM(id) {
         : "Se configurará la red dentro de la VM sin reiniciarla (corte de red de unos segundos).", async () => {
         await api("POST", `/admin/vms/${id}/apply-network`); toast("Aplicando la red…"); vm = await api("GET", `/vms/${id}`); render();
       }, false)));
+  }
+
+  async function loadPerf() {
+    let h;
+    try { h = await api("GET", `/vms/${id}/stats/history?range=${perfRange}`); } catch { return; }
+    const el = $("#perf-body"); if (!el) return;
+    document.querySelectorAll("[data-range]").forEach((x) => x.classList.toggle("on", x.dataset.range === perfRange));
+    $("#perf-table").textContent = perfTable ? "Ver gráficas" : "Ver tabla";
+    const short = ["1h", "6h", "24h"].includes(perfRange);
+    const timeFmt = (t) => { const d = new Date(t * 1000);
+      return short ? d.toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" })
+        : perfRange === "1y" ? d.toLocaleDateString(LOCALE, { month: "short", year: "2-digit" }) : d.toLocaleDateString(LOCALE, { day: "numeric", month: "short" }); };
+    const tipTime = (t) => { const d = new Date(t * 1000);
+      return h.step >= 86400 ? d.toLocaleDateString(LOCALE, { day: "numeric", month: "long", year: "numeric" })
+        : d.toLocaleString(LOCALE, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) + (h.step > 60 ? ` (+${h.step >= 3600 ? h.step / 3600 + " h" : h.step / 60 + " min"})` : ""); };
+    const memTop = h.mem_total_mb ? niceTop(h.mem_total_mb, 1024) : undefined;  // la RAM total siempre cabe
+    const charts = [
+      { title: "CPU", series: [{ key: "cpu", label: `CPU (${h.vcpus} vCPU)`, color: "var(--series-in)" }], top: 100, fmt: (v) => `${(+v).toFixed(v < 10 ? 1 : 0)} %` },
+      { title: "Memoria", series: [{ key: "mem_mb", label: "En uso", color: "var(--series-in)" }], top: memTop, fmt: (v) => fmtMB(Math.round(v)) },
+      { title: "Disco", series: [{ key: "disk_r", label: "Lectura", color: "var(--series-in)" }, { key: "disk_w", label: "Escritura", color: "var(--series-out)" }], fmt: fmtRate, unit: 1024,
+        fmtAxis: (v) => fmtRate(v).replace(".0 ", " ") },
+      { title: "Red", series: [{ key: "net_rx", label: "Entrada", color: "var(--series-in)" }, { key: "net_tx", label: "Salida", color: "var(--series-out)" }], fmt: fmtBits, bits: true,
+        fmtAxis: (v) => fmtBits(v).replace(".0 ", " ") },
+    ];
+    const last = h.points[h.points.length - 1];
+    if (perfTable) {  // la misma información sin depender del color ni del ratón
+      const rows = charts.flatMap((c) => c.series.map((s) => [c.title + (c.series.length > 1 ? " · " + s.label : ""), h.summary[s.key], c.fmt]));
+      el.className = "";
+      el.innerHTML = h.points.length ? `<div class="table-wrap"><table><thead><tr><th>Métrica</th><th>Media</th><th>Máximo</th><th>Último</th></tr></thead><tbody>
+        ${rows.map(([n, sm, f]) => `<tr><td>${esc(n)}</td><td>${sm.avg == null ? "—" : esc(f(sm.avg))}</td><td>${sm.max == null ? "—" : esc(f(sm.max))}</td><td>${sm.last == null ? "—" : esc(f(sm.last))}</td></tr>`).join("")}
+        </tbody></table></div><p class="muted" style="font-size:12px;margin-bottom:0">${h.points.length} puntos de ${h.step >= 3600 ? h.step / 3600 + " h" : h.step / 60 + " min"} en el periodo.</p>`
+        : `<div class="lc-empty">Sin datos en este periodo.</div>`;
+      return;
+    }
+    el.className = "perf-grid";
+    el.innerHTML = charts.map((c, i) => `<div data-chart="${i}"><div class="perf-title"><h3>${c.title}</h3>
+        ${c.series.length > 1 ? `<div class="legend">${c.series.map((s) => `<span><i class="line" style="background:${s.color}"></i>${esc(s.label)}</span>`).join("")}</div>`
+          : last ? `<div class="now">último <b>${esc(c.fmt(last[c.series[0].key]))}</b>${c.series[0].key === "mem_mb" && h.mem_total_mb ? ` de ${fmtMB(h.mem_total_mb)}` : ""}</div>` : ""}</div>
+      ${lineChart({ ...c, points: h.points, from: h.from, to: h.to, step: h.step, timeFmt, aria: `${c.title}: gráfica del periodo` })}</div>`).join("");
+    charts.forEach((c, i) => bindLineChart(el.querySelector(`[data-chart="${i}"]`),
+      { ...c, points: h.points, from: h.from, to: h.to, step: h.step, timeFmt, tipTime, showMax: h.step > 60 }));
   }
 
   async function loadIps() {
@@ -723,7 +863,10 @@ async function viewVM(id) {
     }
   }
 
-  let listsBusy = false, dlBusy = false;
+  let listsBusy = false, dlBusy = false, perfTable = false;
+  let perfRange = "24h";
+  try { perfRange = localStorage.getItem("perfRange") || "24h"; } catch { /* sin almacenamiento */ }
+  if (!PERF_RANGES.some(([k]) => k === perfRange)) perfRange = "24h";
   async function refreshLists() {
     try {
       const [s, b] = await Promise.all([loadSnapshots(), loadBackups()]);
@@ -768,7 +911,7 @@ async function viewVM(id) {
     } else {
       loadStats();
       if (listsBusy || dlBusy) refreshLists();
-      if (++tick % 12 === 0) loadTraffic();  // cada minuto
+      if (++tick % 12 === 0) { loadTraffic(); if (["1h", "6h"].includes(perfRange) && !document.querySelector(".tip:not(.hidden)")) loadPerf(); }  // cada minuto
     }
   }, 5000));
 }

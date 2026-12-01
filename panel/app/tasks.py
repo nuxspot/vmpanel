@@ -474,6 +474,8 @@ def h_delete(ctx: Ctx):
         rdns.on_release(db, ip)
     db.execute(update(IPAddress).where(IPAddress.vm_id == vm.id).values(vm_id=None, extra=False))
     db.execute(update(Task).where(Task.vm_id == vm.id, Task.id != ctx.task.id).values(vm_id=None))
+    from . import stats
+    stats.forget(db, vm.id)
     ctx.task.vm_id = None
     db.delete(vm)
     db.commit()

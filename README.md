@@ -537,6 +537,22 @@ Proxmox y Virtualizor, y quien controla el nodo ya controla la VM igualmente (su
 - **Al actualizar desde una versión anterior:** `bandwidth_gb` era informativo y ahora se aplica, con
   `throttle` por defecto. Revisa tus planes.
 
+## Gráficas de rendimiento
+
+En la página de cada servidor, **Rendimiento** muestra CPU, memoria, disco (lectura/escritura) y red
+(entrada/salida) de la última hora, 6 h, 24 h, 7 días, 30 días o el último año. Al pasar el ratón (o con las flechas
+del teclado) se ven los valores de ese momento; en los periodos largos, también el pico. **Ver tabla** muestra la
+media, el máximo y el último valor de cada métrica.
+
+- Cada `VMPANEL_STATS_INTERVAL` segundos (60) el panel pide a cada nodo, en una sola llamada, los contadores de todas
+  sus VMs encendidas y guarda la tasa desde la lectura anterior. Una VM apagada no tiene datos: la línea se corta.
+- Como un RRD: los puntos de cada minuto se guardan `VMPANEL_STATS_RAW_HOURS` horas (48) y cada hora se resume
+  (media y máximo) en una tabla que se conserva `VMPANEL_STATS_DAYS` días (400). Unas 1.440 filas por VM y día
+  que se borran solas; con muchos servidores conviene PostgreSQL o subir el intervalo.
+- **CPU** en % de los vCPU de la VM (100 % = todos al máximo). **Memoria** en uso vista desde dentro de la VM (driver
+  de balloon, que traen todas las imágenes cloud; si no informa, la que ocupa en el nodo). Disco y red, en bytes/s
+  y bit/s.
+
 ## Cola de tareas
 
 Las operaciones largas (crear, reinstalar, snapshots, backups, restaurar, cambiar de plan, migrar, modo
@@ -585,6 +601,8 @@ La documentación de la API está en `/api/docs`.
 | `VMPANEL_BACKUP_SCHEDULER` | `true` | Pon `false` para desactivar los backups automáticos |
 | `VMPANEL_TRAFFIC_INTERVAL` | `300` | Segundos entre lecturas del tráfico de los nodos (`0` lo desactiva) |
 | `VMPANEL_TASK_RETRY_DELAYS` | `30,60,120,300` | Segundos de espera entre reintentos de una tarea cuando el nodo no responde (uno por reintento) |
+| `VMPANEL_STATS_INTERVAL` | `60` | Segundos entre lecturas para las gráficas de rendimiento (`0` las desactiva) |
+| `VMPANEL_STATS_RAW_HOURS` / `VMPANEL_STATS_DAYS` | `48` / `400` | Horas que se guardan los puntos por minuto / días que se guardan los resúmenes por hora |
 | `VMPANEL_TRAFFIC_COUNT` | `both` | Qué cuenta para el límite: `both` (entrada + salida) u `out` (solo salida) |
 | `VMAGENT_MOCK_SLOW` | `2` | Solo en modo simulado: segundos que tardan crear, backup y restaurar |
 | `VMAGENT_EXPORT_KEEP_HOURS` | `24` | Horas que se conserva en el nodo un backup preparado para descargar |
@@ -624,5 +642,5 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] 2FA (TOTP) y claves de API.
 - [x] Módulo de WHMCS (crear, suspender, terminar, cambiar plan y contraseña, acceso directo, consumo).
 - [x] Registro de auditoría (encadenado, filtros, CSV, actividad por usuario).
-- [ ] Gráficas históricas (guardar las estadísticas en series temporales).
+- [x] Gráficas históricas de CPU, memoria, disco y red (de 1 hora a 1 año).
 - [ ] Contenedores LXC además de KVM.

@@ -201,6 +201,30 @@ class MockDriver:
         if os.path.exists(p):
             os.remove(p)
 
+    # ---- estadísticas para las gráficas (contadores que crecen con el tiempo) ----
+    _counters: dict = {}
+
+    def all_stats(self):
+        import math
+        now = time.time()
+        out = {}
+        for uuid, v in self._load().items():
+            if v.get("state") != "running":
+                continue
+            c = self._counters.setdefault(uuid, {"t": now, "cpu_ns": 0, "rd": 0, "wr": 0, "rx": 0, "tx": 0,
+                                                 "seed": random.random() * 6})
+            dt, c["t"] = now - c["t"], now
+            wave = (math.sin(now / 300 + c["seed"]) + 1) / 2  # carga que sube y baja
+            c["cpu_ns"] += int(dt * 1e9 * v["vcpus"] * (0.05 + 0.6 * wave * random.uniform(0.7, 1.0)))
+            c["rd"] += int(dt * random.uniform(0, 4e6) * wave)
+            c["wr"] += int(dt * random.uniform(0, 2e6))
+            c["rx"] += int(dt * random.uniform(1e4, 3e6) * wave)
+            c["tx"] += int(dt * random.uniform(1e4, 8e5))
+            out[uuid] = {"cpu_ns": c["cpu_ns"], "vcpus": v["vcpus"], "mem_total_mb": v["ram_mb"],
+                         "mem_used_mb": int(v["ram_mb"] * (0.3 + 0.4 * wave)),
+                         "rd_bytes": c["rd"], "wr_bytes": c["wr"], "rx_bytes": c["rx"], "tx_bytes": c["tx"]}
+        return out
+
     # ---- tráfico simulado ----
     def raw_traffic(self, only_uuid=None):
         """Cada lectura suma tráfico aleatorio (VMAGENT_MOCK_TRAFFIC_MB de media por lectura)."""
