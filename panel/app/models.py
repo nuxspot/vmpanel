@@ -35,6 +35,9 @@ class Node(Base):
     api_url: Mapped[str] = mapped_column(String(255))       # https://node1:8443
     api_token: Mapped[str] = mapped_column(String(255))
     bridge: Mapped[str] = mapped_column(String(50), default="br0")
+    # dirección por la que los otros nodos llegan a este para migrar en caliente (red privada si la hay;
+    # vacío = la de su URL de agente)
+    migration_address: Mapped[str] = mapped_column(String(255), default="")
     tls_cert: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # cert autofirmado del agente (PEM)
     enabled: Mapped[bool] = mapped_column(default=True)
     # overcommit: recursos que el panel permite asignar en este nodo

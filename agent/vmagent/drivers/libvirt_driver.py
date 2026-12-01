@@ -446,6 +446,166 @@ class LibvirtDriver:
             conn.close()
         return {"snapshots_kept": kept, "storage": disk.kind}
 
+    # ---------- migración en caliente ----------
+    def disk_size(self, uuid: str) -> int:
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            if dom.isActive():
+                return dom.blockInfo("vda")[0]  # qemu-img no puede abrir un disco en uso
+            return self._disk(uuid, dom).size()
+        finally:
+            conn.close()
+
+    def live_check(self, uuid: str):
+        """Lo que impide migrar en caliente (se comprueba antes de copiar nada)."""
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            if not dom.isActive():
+                raise DriverError("la VM tiene que estar encendida (apagada: usa la migración normal)")
+            if self.in_rescue(uuid):
+                raise DriverError("la VM está en modo rescate")
+            disk = self._disk(uuid, dom)
+            if dom.listAllSnapshots() or (disk.snapshots == "volume" and disk.snap_names()):
+                raise DriverError("la VM tiene snapshots: bórralos o usa la migración normal (en frío)")
+            for d in ET.fromstring(dom.XMLDesc(0)).findall("./devices/disk[@device='cdrom']"):
+                if d.find("target").get("dev") == "sdb" and d.find("source") is not None:
+                    raise DriverError("la VM tiene una ISO montada: expúlsala antes de migrar en caliente")
+        finally:
+            conn.close()
+
+    def live_prepare(self, spec: VMSpec, disk_bytes: int) -> dict:
+        """Destino: disco vacío en el almacenamiento de este nodo y filtros de red. Devuelve el <disk> y el bridge
+        que el origen pondrá en la definición que manda."""
+        conn = self._conn()
+        try:
+            try:
+                conn.lookupByName(_dom_name(spec.uuid))
+                raise DriverError("la VM ya existe en el nodo destino")
+            except libvirt.libvirtError:
+                pass
+            if spec.ip6:
+                nwfilters.ensure(conn)
+        finally:
+            conn.close()
+        disk = storage.default_disk(spec.uuid)
+        if disk.exists():
+            disk.delete_all()  # restos de un intento anterior
+        disk.create_empty(disk_bytes)
+        return {"disk_xml": disk.disk_xml(), "bridge": spec.bridge or config.DEFAULT_BRIDGE, "storage": disk.kind}
+
+    @staticmethod
+    def _retarget(xml: str, disk_xml: str, bridge: str) -> str:
+        """La definición de la VM con el disco y el bridge del destino."""
+        root = ET.fromstring(xml)
+        devices = root.find("devices")
+        for i, d in enumerate(list(devices)):
+            if d.tag == "disk" and d.get("device") == "disk" and d.find("target").get("dev") == "vda":
+                new = ET.fromstring(disk_xml)
+                for keep in ("address", "boot", "alias"):  # misma posición en el bus (ABI estable)
+                    el = d.find(keep)
+                    if el is not None:
+                        new.append(el)
+                devices.remove(d)
+                devices.insert(i, new)
+                break
+        for iface in devices.findall("interface[@type='bridge']"):
+            iface.find("source").set("bridge", bridge)
+        return ET.tostring(root, encoding="unicode")
+
+    def live_migrate(self, uuid: str, dest_host: str, disk_xml: str, bridge: str, bandwidth_mib: int = 0,
+                     progress: dict | None = None) -> dict:
+        """Origen: migración en caliente con copia del disco (NBD) cifrada con TLS, de libvirt a libvirt."""
+        from .. import livemig
+        self.live_check(uuid)
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
+            flags_xml = libvirt.VIR_DOMAIN_XML_MIGRATABLE | libvirt.VIR_DOMAIN_XML_SECURE
+            live_xml = self._retarget(dom.XMLDesc(flags_xml), disk_xml, bridge)
+            persist_xml = self._retarget(dom.XMLDesc(flags_xml | libvirt.VIR_DOMAIN_XML_INACTIVE), disk_xml, bridge)
+            host = livemig.host_for_uri(dest_host)
+            params = {libvirt.VIR_MIGRATE_PARAM_DEST_XML: live_xml,
+                      libvirt.VIR_MIGRATE_PARAM_PERSIST_XML: persist_xml,
+                      libvirt.VIR_MIGRATE_PARAM_MIGRATE_DISKS: ["vda"],  # los CD (cloud-init) ya están copiados
+                      libvirt.VIR_MIGRATE_PARAM_URI: f"tcp://{host}"}
+            if bandwidth_mib:
+                params[libvirt.VIR_MIGRATE_PARAM_BANDWIDTH] = int(bandwidth_mib)
+            flags = (libvirt.VIR_MIGRATE_LIVE | libvirt.VIR_MIGRATE_PEER2PEER | libvirt.VIR_MIGRATE_PERSIST_DEST
+                     | libvirt.VIR_MIGRATE_UNDEFINE_SOURCE | libvirt.VIR_MIGRATE_NON_SHARED_DISK
+                     | libvirt.VIR_MIGRATE_TLS | libvirt.VIR_MIGRATE_AUTO_CONVERGE)
+            result: dict = {}
+
+            def run():
+                c2 = self._conn()  # conexión propia: la principal se usa para leer el progreso
+                try:
+                    c2.lookupByName(_dom_name(uuid)).migrateToURI3(f"qemu+tls://{host}/system", params, flags)
+                except libvirt.libvirtError as e:
+                    result["error"] = str(e)
+                finally:
+                    c2.close()
+            import threading
+            t = threading.Thread(target=run, daemon=True)
+            started = time.monotonic()
+            t.start()
+            while t.is_alive():
+                t.join(2)
+                if progress is not None:
+                    try:
+                        st = dom.jobStats()
+                        progress.update(
+                            memory_total=st.get("memory_total", 0), memory_done=st.get("memory_processed", 0),
+                            disk_total=st.get("disk_total", 0), disk_done=st.get("disk_processed", 0),
+                            dirty_rate=st.get("memory_dirty_rate", 0), iteration=st.get("memory_iteration", 0),
+                            seconds=int(time.monotonic() - started))
+                    except libvirt.libvirtError:
+                        pass  # el trabajo terminó entre medias
+            if "error" in result:
+                raise DriverError(f"la migración en caliente falló: {result['error']}")
+            # la VM ya vive en el destino (y no está definida aquí): fuera su disco y la ISO de cloud-init
+            disk.delete_all()
+            for path in (self._paths(uuid)[1], storage.meta_path(uuid)):
+                if os.path.exists(path):
+                    os.remove(path)
+            return {"seconds": int(time.monotonic() - started)}
+        finally:
+            conn.close()
+
+    def live_finish(self, uuid: str) -> dict:
+        """Destino: tras migrar, arranque automático y rutas del modo enrutado."""
+        conn = self._conn()
+        try:
+            dom = self._dom(conn, uuid)
+            if not dom.isActive():
+                raise DriverError("la VM no está encendida en el destino")
+            dom.setAutostart(1)
+            self._after_start(dom)
+            return {"state": "running"}
+        finally:
+            conn.close()
+
+    def live_abort(self, uuid: str):
+        """Destino: deshacer la preparación si la migración no llegó a completarse."""
+        conn = self._conn()
+        try:
+            try:
+                dom = conn.lookupByName(_dom_name(uuid))
+                if dom.isActive():
+                    raise DriverError("la VM está encendida en el destino: no se deshace")
+                dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
+            except libvirt.libvirtError:
+                pass
+        finally:
+            conn.close()
+        for d in storage.probe(uuid):
+            d.delete_all()
+        for path in (self._paths(uuid)[1],):
+            if os.path.exists(path):
+                os.remove(path)
+        shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
+
     # ---------- cambio de plan ----------
     def resize(self, uuid: str, vcpus: int, ram_mb: int, disk_gb: int, cpu_percent: int, net_speed_mbps: int) -> dict:
         """Aplica nuevos recursos. Disco: solo crecer (en caliente). CPU %/red: en caliente.

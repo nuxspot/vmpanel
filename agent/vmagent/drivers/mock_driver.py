@@ -303,6 +303,102 @@ class MockDriver:
                                     "gateway6": spec.gateway6, "extra_ips": spec.extra_ips}}
             self._save(d)
 
+    # ---- migración en caliente simulada ----
+    @staticmethod
+    def _live_state(update=None):
+        path = STATE_FILE + ".live.json"
+        data = json.load(open(path)) if os.path.exists(path) else {}
+        if update:
+            update(data)
+            with open(path, "w") as f:
+                json.dump(data, f)
+        return data
+
+    def disk_size(self, uuid):
+        return os.path.getsize(migration_path(uuid, "disk.qcow2"))
+
+    def live_check(self, uuid):
+        v = self._vm(self._load(), uuid)
+        if v["state"] != "running":
+            raise DriverError("la VM tiene que estar encendida (apagada: usa la migración normal)")
+        if v.get("rescue"):
+            raise DriverError("la VM está en modo rescate")
+        if v.get("snapshots"):
+            raise DriverError("la VM tiene snapshots: bórralos o usa la migración normal (en frío)")
+        if v.get("iso"):
+            raise DriverError("la VM tiene una ISO montada: expúlsala antes de migrar en caliente")
+
+    def live_prepare(self, spec, disk_bytes):
+        with _lock:
+            if spec.uuid in self._load():
+                raise DriverError("la VM ya existe en el nodo destino")
+            self._live_state(lambda x: x.__setitem__(spec.uuid, {"spec": spec.__dict__, "disk_bytes": disk_bytes}))
+        p = migration_path(spec.uuid, "disk.qcow2")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:  # «disco vacío»; QEMU lo rellenaría al migrar
+            f.truncate(disk_bytes)
+        return {"disk_xml": f"<disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='{p}'/>"
+                            "<target dev='vda' bus='virtio'/></disk>", "bridge": spec.bridge or "br0", "storage": "file"}
+
+    def live_migrate(self, uuid, dest_host, disk_xml, bridge, bandwidth_mib=0, progress=None):
+        self.live_check(uuid)
+        slow = float(os.environ.get("VMAGENT_MOCK_SLOW", "2"))
+        total = self.disk_size(uuid)
+        steps = 5
+        for i in range(1, steps + 1):  # la VM sigue encendida mientras tanto
+            time.sleep(slow / steps)
+            if progress is not None:
+                progress.update(disk_total=total, disk_done=total * i // steps, memory_total=1 << 30,
+                                memory_done=(1 << 30) * i // steps, iteration=i, seconds=int(slow * i / steps))
+        if os.environ.get("VMAGENT_MOCK_LIVE_FAIL"):
+            raise DriverError("la migración en caliente falló: simulado")
+        # el destino de verdad recibiría el contenido del disco: aquí se deja en un archivo de intercambio
+        handoff = os.path.join(os.path.dirname(STATE_FILE), f"live-{uuid}.disk")
+        shutil.copyfile(migration_path(uuid, "disk.qcow2"), handoff)
+        with _lock:
+            d = self._load()
+            d.pop(uuid, None)
+            self._save(d)
+        for name in ("disk.qcow2", "seed.iso"):
+            path = migration_path(uuid, name)
+            if os.path.exists(path):
+                os.remove(path)
+        return {"seconds": int(slow)}
+
+    def live_finish(self, uuid):
+        with _lock:
+            pend = self._live_state().get(uuid)
+            self._live_state(lambda x: x.pop(uuid, None))
+            d = self._load()
+            if uuid not in d:
+                if not pend:
+                    raise DriverError("la VM no está en el destino")
+                s = pend["spec"]
+                d[uuid] = {"state": "running", "ram_mb": s["ram_mb"], "disk_gb": s["disk_gb"], "vcpus": s["vcpus"],
+                           "net_speed_mbps": s["net_speed_mbps"], "snapshots": {},
+                           "net": {"mode": s["network_mode"], "ip": s["ip"], "prefix": s["prefix"], "gateway": s["gateway"],
+                                   "mac": s["mac"], "ip6": s["ip6"], "prefix6": s["prefix6"] if s["ip6"] else None,
+                                   "gateway6": s["gateway6"], "extra_ips": s.get("extra_ips", [])}}
+            self._save(d)
+        handoff = os.path.join(os.path.dirname(STATE_FILE), f"live-{uuid}.disk")
+        if os.path.exists(handoff):
+            shutil.move(handoff, migration_path(uuid, "disk.qcow2"))
+        return {"state": "running"}
+
+    def live_abort(self, uuid):
+        with _lock:
+            d = self._load()
+            if uuid in d and d[uuid]["state"] == "running":
+                raise DriverError("la VM está encendida en el destino: no se deshace")
+            self._live_state(lambda x: x.pop(uuid, None))
+            d.pop(uuid, None)
+            self._save(d)
+        for name in ("disk.qcow2", "seed.iso"):
+            path = migration_path(uuid, name)
+            if os.path.exists(path):
+                os.remove(path)
+        shutil.rmtree(os.path.join(config.BACKUP_DIR, uuid), ignore_errors=True)
+
     # ---- ISOs y rescate simulados (las ISOs son archivos reales en ISO_DIR) ----
     def list_isos(self):
         os.makedirs(config.ISO_DIR, exist_ok=True)

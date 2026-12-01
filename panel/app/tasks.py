@@ -646,6 +646,114 @@ def h_iso_download(ctx: Ctx):
     ctx.db.commit()
 
 
+# ---- migración en caliente ----
+def _live_where(node, uuid) -> str:
+    """Estado de la VM en un nodo: running/stopped/... · absent (no está) · unknown (el nodo no responde)."""
+    try:
+        return agent_client.call(node, "GET", f"/vms/{uuid}", timeout=15)["state"]
+    except agent_client.AgentNotFound:
+        return "absent"
+    except agent_client.AgentError:
+        return "unknown"
+
+
+def _live_complete(ctx: Ctx, src, tgt):
+    db, vm = ctx.db, ctx.vm
+    vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
+    vm.status = "running"
+    db.commit()
+    try:
+        if ctx.state.get("ticket"):
+            agent_client.call(src, "DELETE", f"/export/{ctx.state['ticket']}")
+        agent_client.call(src, "DELETE", f"/vms/{vm.uuid}", timeout=300)  # restos y backups locales (ya copiados)
+    except agent_client.AgentError:
+        log.exception("no se pudo limpiar el origen tras migrar en caliente %s", vm.hostname)
+
+
+def _live_rollback(ctx: Ctx, err):
+    """Antes de deshacer nada: ¿dónde está la VM de verdad? (el panel o un agente pudo reiniciarse a mitad)."""
+    from .models import Node
+    db, st, vm = ctx.db, ctx.state, ctx.vm
+    if vm is None:
+        return
+    src, tgt = db.get(Node, st.get("src", vm.node_id)), db.get(Node, ctx.params["node_id"])
+    on_tgt, on_src = _live_where(tgt, vm.uuid), _live_where(src, vm.uuid)
+    if on_tgt == "running" and on_src == "absent":  # la migración sí terminó
+        try:
+            agent_client.call(tgt, "POST", f"/vms/{vm.uuid}/live/finish", timeout=60)
+        except agent_client.AgentError:
+            log.exception("live/finish tras reanudar")
+        _live_complete(ctx, src, tgt)
+        ctx.note(f"migrada en caliente de {src.name} a {tgt.name} (confirmado tras un corte)")
+        return
+    if "job:live_prepare" in st and on_tgt != "running":
+        try:
+            agent_client.call(tgt, "POST", f"/vms/{vm.uuid}/live/abort", timeout=120)
+        except agent_client.AgentError:
+            log.exception("no se pudo deshacer la preparación en %s", tgt.name)
+    if st.get("ticket"):
+        try:
+            agent_client.call(src, "DELETE", f"/export/{st['ticket']}")
+        except agent_client.AgentError:
+            pass
+    vm.status = on_src if on_src in ("running", "stopped") else "error"
+    db.commit()
+
+
+@handler("live_migrate", on_fail=_live_rollback)
+def h_live_migrate(ctx: Ctx):
+    from . import livemig
+    from .models import Node
+    db, vm = ctx.db, ctx.vm
+    tgt = db.get(Node, ctx.params["node_id"])
+    if "src" not in ctx.state:
+        ctx.save(src=vm.node_id)
+    src = db.get(Node, ctx.state["src"])
+    # 1. certificados de la CA del panel en los dos nodos (solo la primera vez o si cambió la CA)
+    if not ctx.state.get("pki"):
+        ctx.note("preparando los certificados de migración")
+        for n in (src, tgt):
+            if not livemig.ready(db, n):
+                livemig.provision(db, n)
+        ctx.save(pki=True)
+    # 2. el destino copia la ISO de cloud-init y los backups locales y crea un disco vacío
+    if "ticket" not in ctx.state:
+        f = agent_client.call(src, "POST", f"/vms/{vm.uuid}/live/files", timeout=60)
+        ctx.save(ticket=f["ticket"], files=f["files"], disk_bytes=f["disk_bytes"])
+    ctx.note("preparando el nodo destino")
+    spec = build_spec(vm, None, None)
+    spec.update(bridge=tgt.bridge, password=None, ssh_key=None)
+    prep = ctx.job("live_prepare", tgt, "POST", "/vms/live/prepare",
+                   {"source_url": src.api_url, "source_cert": src.tls_cert or None, "ticket": ctx.state["ticket"],
+                    "files": ctx.state["files"], "spec": spec, "disk_bytes": ctx.state["disk_bytes"]}, timeout=24 * 3600)
+    # 3. migración: disco y memoria se copian con la VM funcionando; al final, una pausa de milisegundos
+    jid = ctx.state.get("job:live")
+    if not jid:
+        jid = agent_client.call(src, "POST", f"/vms/{vm.uuid}/live/migrate",
+                                {"dest_host": livemig.node_address(tgt), "disk_xml": prep["disk_xml"],
+                                 "bridge": prep["bridge"], "bandwidth_mib": ctx.params.get("bandwidth_mib", 0)},
+                                timeout=60)["job_id"]
+        ctx.save(**{"job:live": jid})
+    while True:
+        time.sleep(3)
+        job = agent_client.call(src, "GET", f"/jobs/{jid}", timeout=15)
+        pr = job.get("progress") or {}
+        pct = lambda d, t: f"{d * 100 // t} %" if t else "—"  # noqa: E731
+        ctx.note(f"copiando: disco {pct(pr.get('disk_done', 0), pr.get('disk_total', 0))} · memoria "
+                 f"{pct(pr.get('memory_done', 0), pr.get('memory_total', 0))}"
+                 + (f" (pasada {pr['iteration']})" if pr.get("iteration", 0) > 1 else ""))
+        if job["status"] == "done":
+            break
+        if job["status"] == "failed":
+            raise agent_client.AgentError(f"nodo {src.name}: {job.get('error')}")
+    # 4. la VM ya funciona en el destino
+    agent_client.call(tgt, "POST", f"/vms/{vm.uuid}/live/finish", timeout=60)
+    _live_complete(ctx, src, tgt)
+    secs = (job.get("result") or {}).get("seconds")
+    ctx.note(f"migrada en caliente de {src.name} a {tgt.name}" + (f" en {secs} s" if secs else "")
+             + (f" · disco en {prep.get('storage')}" if prep.get("storage") else ""))
+
+
 # ---- migración entre nodos (máquina de estados reanudable) ----
 def _migrate_rollback(ctx: Ctx, err):
     from .models import Node

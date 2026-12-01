@@ -440,14 +440,23 @@ async function viewVM(id) {
         const o = await api("GET", "/admin/options");
         const nodes = o.nodes.filter((n) => n.id !== vm.node_id);
         if (!nodes.length) return toast("No hay otros nodos habilitados", true);
+        const canLive = vm.status === "running" && !vm.iso;
         formModal(`Migrar ${vm.hostname}`, [
           { name: "node_id", label: "Nodo destino", int: true, full: true, options: nodes.map((n) => ({ value: n.id, label: n.name })) },
+          ...(canLive ? [{ name: "live", label: "En caliente: sin apagarla (conserva sus IPs; sin snapshots)", type: "checkbox", value: true, full: true },
+            { name: "bandwidth_mib", label: "Límite de la copia en MB/s (0 = sin límite)", type: "number", value: 0, int: true, full: true }] : []),
         ], null, async (d) => {
           closeModal();
-          confirmBox(`${vm.hostname} se apagará, se copiará al nodo destino (disco, snapshots y backups locales) y arrancará allí. `
-            + "Estará sin servicio mientras dure la copia. Si sus IPs pertenecen a un pool de este nodo, recibirá IPs del destino.", async () => {
+          const live = !!d.live;
+          if (!live) delete d.bandwidth_mib;
+          const text = live
+            ? `${vm.hostname} seguirá funcionando mientras se copian su disco y su memoria al nodo destino (cifrado). `
+              + "Al final se pausa una fracción de segundo y continúa en el destino con las mismas IPs. Sus backups locales también se copian."
+            : `${vm.hostname} se apagará, se copiará al nodo destino (disco, snapshots y backups locales) y arrancará allí. `
+              + "Estará sin servicio mientras dure la copia. Si sus IPs pertenecen a un pool de este nodo, recibirá IPs del destino.";
+          confirmBox(text, async () => {
             const r = await api("POST", `/admin/vms/${id}/migrate`, d);
-            toast(r.new_ips.length ? `Migrando: ${r.new_ips.join(", ")} se sustituirán por IPs del destino` : "Migrando…");
+            toast(r.live ? "Migrando en caliente… el progreso aparece en las tareas" : r.new_ips.length ? `Migrando: ${r.new_ips.join(", ")} se sustituirán por IPs del destino` : "Migrando…");
             vm = await api("GET", `/vms/${id}`); render();
           }, false);
         }, "Continuar");
@@ -790,7 +799,8 @@ function checkHealth(nodes) {
     const h = await api("GET", `/admin/nodes/${n.id}/health`).catch((e) => ({ online: false, error: e.message }));
     const el = $(`#health-${n.id}`); if (!el) return;
     el.innerHTML = h.online
-      ? `${badge("running", "live", "online")} <span class="muted" style="font-size:12px">${h.cpus} CPU · ${fmtMB(h.ram_free_mb)} libres · ${h.disk_free_gb} GB libres${h.storage ? " (" + esc(h.storage) + ")" : ""}</span>`
+      ? `${badge("running", "live", "online")} <span class="muted" style="font-size:12px">${h.cpus} CPU · ${fmtMB(h.ram_free_mb)} libres · ${h.disk_free_gb} GB libres${h.storage ? " (" + esc(h.storage) + ")" : ""}</span>
+        ${h.live_migration ? `<div class="muted" style="font-size:12px">✓ migración en caliente preparada</div>` : ""}`
       : `<span class="badge error" title="${esc(h.error)}">offline</span>`;
   });
 }
@@ -854,6 +864,7 @@ const viewNodes = () => viewCrud({
     { name: "api_url", label: "URL del agente", required: true, placeholder: "https://10.0.0.2:8443" },
     { name: "api_token", label: it ? "Token del agente (reintroducir)" : "Token del agente", required: true, type: "password" },
     { name: "bridge", label: "Bridge de red", value: "br0" },
+    { name: "migration_address", label: "IP para migrar en caliente (red privada; vacío = la de la URL)", placeholder: "10.0.0.2" },
     { name: "tls_cert", label: "Certificado TLS del agente (PEM, lo muestra install-agent.sh)", type: "textarea", full: true, placeholder: "-----BEGIN CERTIFICATE-----" },
     { name: "cpu_limit", label: "Límite vCPU (0 = sin límite)", type: "number", value: 0 },
     { name: "ram_limit_mb", label: "Límite RAM MB (0 = sin límite)", type: "number", value: 0 },

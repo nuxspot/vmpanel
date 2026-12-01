@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import agent_client, audit, config, notify, rdns, tasks, traffic
+from . import agent_client, audit, config, livemig, notify, rdns, tasks, traffic
 from .db import SessionLocal, engine, get_db, migrate
 from .models import (VM, Backup, BackupStorage, EmailOutbox, IPAddress, IPPool, IsoImage, Node, OSTemplate, Plan,
                      Snapshot, Task, TrafficDaily, User)
@@ -159,7 +159,8 @@ def row(obj, *fields):
     return {f: getattr(obj, f) for f in fields}
 
 
-NODE_F = ("id", "name", "api_url", "bridge", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb", "disk_limit_gb")
+NODE_F = ("id", "name", "api_url", "bridge", "migration_address", "tls_cert", "enabled", "cpu_limit", "ram_limit_mb",
+          "disk_limit_gb")
 PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
           "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps", "backup_storage_id",
           "extra_ipv4")
@@ -1640,11 +1641,14 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
     if not tgt.enabled:
         raise HTTPException(409, f"el nodo {tgt.name} está deshabilitado")
     check_capacity(db, tgt, vm.vcpus, vm.ram_mb, vm.disk_gb)
+    health = {}
     for n in (vm.node, tgt):
         try:
-            agent_client.call(n, "GET", "/health", timeout=10)
+            health[n.id] = agent_client.call(n, "GET", "/health", timeout=10)
         except agent_client.AgentError as e:
             raise HTTPException(502, str(e))
+    if body.live:
+        return _start_live_migration(db, vm, tgt, me, body, health)
     # comprobar ya que habrá IPs libres en el destino para las que no sirvan allí
     replace = tasks.ips_to_replace(vm, tgt.id)
     mode, taken = None, set()
@@ -1669,6 +1673,40 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
     t = tasks.enqueue(db, "migrate", vm=vm, user=me, message=f"hacia {tgt.name}",
                       params={"node_id": tgt.id, "was_running": was_running})
     return {"task_id": t.id, "new_ips": [ip.address for ip in replace]}
+
+
+def _start_live_migration(db, vm: VM, tgt: Node, me: User, body: VMMigrate, health: dict):
+    """En caliente la VM sigue funcionando y conserva sus IPs: tienen que valer también en el destino."""
+    if vm.status != "running":
+        raise HTTPException(409, "la VM tiene que estar encendida (apagada: usa la migración normal)")
+    if not all(h.get("live_capable") for h in health.values()):
+        raise HTTPException(409, "algún nodo tiene un agente antiguo: actualízalo para migrar en caliente")
+    if vm.snapshots:
+        raise HTTPException(409, "la VM tiene snapshots: bórralos o usa la migración normal (en frío)")
+    if vm.iso_id:
+        raise HTTPException(409, "la VM tiene una ISO montada: expúlsala antes de migrar en caliente")
+    bad = tasks.ips_to_replace(vm, tgt.id)
+    if bad:
+        raise HTTPException(409, f"{', '.join(i.address for i in bad)} no {'sirve' if len(bad) == 1 else 'sirven'} en "
+                                 f"{tgt.name}: en caliente la VM conserva sus IPs. Usa pools compartidos entre nodos "
+                                 "(sin nodo asignado) o la migración normal, que le da IPs nuevas.")
+    vm.status = "migrating"
+    db.commit()
+    t = tasks.enqueue(db, "live_migrate", vm=vm, user=me, action="live-migrate", message=f"en caliente hacia {tgt.name}",
+                      params={"node_id": tgt.id, "bandwidth_mib": body.bandwidth_mib})
+    return {"task_id": t.id, "new_ips": [], "live": True}
+
+
+@app.post("/api/admin/nodes/{node_id}/migration-setup", dependencies=admin)
+def node_migration_setup(node_id: int, db: Session = Depends(get_db)):
+    """Instala en el nodo el certificado para migrar en caliente (lo firma la CA del panel)."""
+    n = get_or_404(db, Node, node_id)
+    try:
+        return livemig.provision(db, n)
+    except livemig.PkiError as e:
+        raise HTTPException(500, str(e))
+    except agent_client.AgentError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.post("/api/admin/vms/{vm_id}/apply-network")

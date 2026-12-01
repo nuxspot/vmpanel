@@ -387,6 +387,29 @@ En la ficha de la VM (administración):
 
 **Si algo falla**, se limpia el destino, se devuelven las IPs y la VM vuelve a arrancar en el origen.
 
+### Migración en caliente
+
+Con la casilla **En caliente** del diálogo de migrar, la VM **sigue funcionando** mientras se copian su disco y su
+memoria; al final se pausa una fracción de segundo y continúa en el destino con las mismas IPs y conexiones.
+
+- **Cómo:** libvirt a libvirt, con copia del disco incluida (no hace falta almacenamiento compartido) y todo el
+  tráfico **cifrado con TLS**. Funciona entre almacenamientos distintos (qcow2 ↔ LVM ↔ ZFS). Primero se copian la ISO
+  de cloud-init y los backups locales con el mismo ticket temporal de la migración normal.
+- **Certificados:** el panel hace de autoridad de certificación privada. La primera vez, cada nodo genera su clave
+  (nunca sale del nodo), el panel le firma un certificado con su dirección y el nodo activa libvirt TLS
+  (`libvirtd-tls.socket`, puerto 16514; libvirtd se reinicia sin afectar a las VMs). Libvirt solo acepta conexiones
+  de nodos con certificado de esa CA. Si el nodo ya tenía certificados de libvirt propios, no se tocan y se avisa.
+- **Red entre nodos:** cada nodo tiene que llegar a los demás por TCP **16514** (libvirt) y **49152-49215** (datos
+  de QEMU). Si hay una red privada entre nodos, pon su IP en **Nodos → Editar → IP para migrar en caliente**. Con ufw
+  activo, el nodo abre esos puertos solo a los otros nodos.
+- **Requisitos:** la VM encendida, sin snapshots y sin ISO montada, y que **sus IPs valgan en el destino** (pools
+  globales, sin nodo asignado, en la misma red o enrutadas a ambos nodos). Si no, usa la migración normal.
+- Opcionalmente se limita la velocidad de la copia (MB/s) para no saturar la red. El progreso (disco, memoria y
+  pasadas) se ve en las tareas de la VM. Las VMs con mucha escritura en memoria se ralentizan un poco al final
+  para que la copia converja (auto-converge).
+- **Si falla** a mitad, la VM sigue en el origen sin interrupción y el destino se limpia. Si el panel se reinicia
+  durante la migración, al volver comprueba dónde está la VM y termina o deshace.
+
 ## Verificación en dos pasos y claves de API
 
 **2FA (TOTP).** Se activa en **Mi cuenta**: se escanea el QR con cualquier app de autenticación (Google
@@ -596,7 +619,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Aplicar cambios de IP o MAC sin reinstalar la VM, y cambiar la contraseña de root (agente de QEMU).
 - [x] IPv6, IPs adicionales por VM y DNS inverso (rDNS) con PowerDNS.
 - [x] Cambiar de plan (subir/bajar) y migración en frío entre nodos.
-- [ ] Migración en caliente (sin apagar la VM; requiere conexión directa entre los libvirt de los nodos).
+- [x] Migración en caliente (TLS entre nodos con certificados de la CA del panel, copia del disco incluida).
 - [x] ISOs propias (biblioteca, montaje y arranque) y modo rescate.
 - [x] 2FA (TOTP) y claves de API.
 - [x] Módulo de WHMCS (crear, suspender, terminar, cambiar plan y contraseña, acceso directo, consumo).

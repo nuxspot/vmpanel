@@ -40,6 +40,7 @@ class NodeIn(BaseModel):
     api_url: str = Field(pattern=r"^https?://")
     api_token: str = Field(min_length=16)
     bridge: str = "br0"
+    migration_address: str = Field(default="", pattern=r"^[A-Za-z0-9.:-]{0,253}$")
     tls_cert: Optional[str] = None
     enabled: bool = True
     cpu_limit: int = 0
@@ -233,6 +234,8 @@ class VMResize(BaseModel):
 
 class VMMigrate(BaseModel):
     node_id: int
+    live: bool = False                                  # en caliente (sin apagar la VM)
+    bandwidth_mib: int = Field(default=0, ge=0, le=100000)  # límite de la copia en MiB/s (0 = sin límite)
 
 
 class RootPassword(BaseModel):

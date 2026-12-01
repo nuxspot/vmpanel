@@ -15,10 +15,10 @@ from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
-from . import chunkstore, config
+from . import chunkstore, config, livemig
 from .drivers import get_driver
 from . import remote
-from .drivers.base import BusyError, DriverError, VMSpec, backup_path, migration_path, vm_lock
+from .drivers.base import BusyError, DriverError, VMSpec, backup_path, migration_files, migration_path, vm_lock
 from .remote import StorageSpec
 from .traffic import TrafficCounter
 
@@ -152,7 +152,8 @@ def start_job(uuid: str, fn, *args) -> str:
 
 @app.get("/health", dependencies=[Depends(auth)])
 async def health():
-    return await run_in_threadpool(_run, driver.node_info)
+    info = await run_in_threadpool(_run, driver.node_info)
+    return {**info, "live_migration": livemig.configured(), "live_capable": hasattr(driver, "live_migrate")}
 
 
 @app.get("/templates", dependencies=[Depends(auth)])
@@ -290,6 +291,116 @@ async def import_vm(body: ImportIn):
             raise
         return {"ok": True, "files": len(files), **res}
     return {"job_id": start_job(uuid, job)}
+
+
+# ---------------- migración en caliente ----------------
+class CsrIn(BaseModel):
+    cn: str = Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class PkiIn(BaseModel):
+    ca: str = Field(max_length=20000)
+    cert: str = Field(max_length=20000)
+    peers: list[str] = Field(default=[], max_length=500)
+
+
+@app.get("/migration/status", dependencies=[Depends(auth)])
+async def migration_status():
+    return await run_in_threadpool(_run, livemig.status)
+
+
+@app.post("/migration/csr", dependencies=[Depends(auth)])
+async def migration_csr(body: CsrIn):
+    return {"csr": await run_in_threadpool(_run, livemig.csr, body.cn)}
+
+
+@app.post("/migration/install", dependencies=[Depends(auth)])
+async def migration_install(body: PkiIn):
+    import ipaddress
+    for peer in body.peers:
+        if not re.match(r"^[A-Za-z0-9.:-]{1,253}$", peer):
+            raise HTTPException(400, f"dirección inválida: {peer}")
+        try:
+            ipaddress.ip_address(peer)
+        except ValueError:
+            pass  # nombre de host
+    return await run_in_threadpool(_run, livemig.install, body.ca, body.cert, body.peers)
+
+
+@app.post("/vms/{uuid}/live/files", dependencies=[Depends(auth)])
+async def live_files(uuid: str):
+    """Origen: comprueba que se puede migrar en caliente y da un ticket para los archivos que no son el disco
+    (ISO de cloud-init y backups locales); el disco lo copia QEMU durante la migración."""
+    import secrets as _s
+    valid_uuid(uuid)
+    await run_in_threadpool(_run, driver.live_check, uuid)
+    files = {n: path for n, path in migration_files(uuid).items() if n != "disk.qcow2"}
+    ticket = _s.token_urlsafe(32)
+    EXPORTS[ticket] = {"uuid": uuid, "files": files, "expires": time.time() + EXPORT_TTL}
+    return {"ticket": ticket, "files": [{"name": n, "size": os.path.getsize(path)} for n, path in files.items()],
+            "disk_bytes": await run_in_threadpool(_run, driver.disk_size, uuid)}
+
+
+class LivePrepareIn(BaseModel):
+    source_url: str = Field(pattern=r"^https?://")
+    source_cert: Optional[str] = None
+    ticket: str = Field(min_length=20, max_length=100)
+    files: list[ImportFile]
+    spec: CreateVM
+    disk_bytes: int = Field(ge=1)
+
+
+@app.post("/vms/live/prepare", dependencies=[Depends(auth)])
+async def live_prepare(body: LivePrepareIn):
+    uuid = valid_uuid(body.spec.uuid)
+
+    def job():
+        files = _download(body)
+        try:
+            return driver.live_prepare(VMSpec(**body.spec.model_dump()), body.disk_bytes)
+        except Exception:
+            for path in files:
+                if os.path.exists(path):
+                    os.remove(path)
+            raise
+    return {"job_id": start_job(uuid, job)}
+
+
+class LiveMigrateIn(BaseModel):
+    dest_host: str = Field(pattern=r"^[A-Za-z0-9.:-]{1,253}$")
+    disk_xml: str = Field(max_length=4000)
+    bridge: str = Field(pattern=r"^[A-Za-z0-9._-]{1,15}$")
+    bandwidth_mib: int = Field(default=0, ge=0, le=100000)
+
+
+@app.post("/vms/{uuid}/live/migrate", dependencies=[Depends(auth)])
+async def live_migrate(uuid: str, body: LiveMigrateIn):
+    import xml.etree.ElementTree as ET
+    valid_uuid(uuid)
+    try:  # el <disk> lo generó el agente destino: comprobar que es lo esperado
+        d = ET.fromstring(body.disk_xml)
+        assert d.tag == "disk" and d.get("device") == "disk" and d.find("target").get("dev") == "vda"
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, "disk_xml inválido")
+    progress: dict = {}
+
+    def job():
+        flush_traffic(uuid)
+        return driver.live_migrate(uuid, body.dest_host, body.disk_xml, body.bridge, body.bandwidth_mib, progress)
+    jid = start_job(uuid, job)
+    JOBS[jid]["progress"] = progress  # el panel lo lee con GET /jobs/{id}
+    return {"job_id": jid}
+
+
+@app.post("/vms/{uuid}/live/finish", dependencies=[Depends(auth)])
+async def live_finish(uuid: str):
+    return await run_in_threadpool(_locked, valid_uuid(uuid), driver.live_finish, uuid)
+
+
+@app.post("/vms/{uuid}/live/abort", dependencies=[Depends(auth)])
+async def live_abort(uuid: str):
+    await run_in_threadpool(_locked, valid_uuid(uuid), driver.live_abort, uuid)
+    return {"ok": True}
 
 
 class ResizeIn(BaseModel):

@@ -101,6 +101,10 @@ class Disk:
             self.delete()
             raise
 
+    def create_empty(self, size_bytes: int):
+        """Disco vacío de ese tamaño (destino de una migración en caliente: QEMU copia el contenido)."""
+        self._create(size_bytes)
+
     def replace_from(self, src: str, src_fmt: str, size_bytes: int):
         """Restaurar: el contenido de src sustituye al disco (sus snapshots se pierden)."""
         size_bytes = max(size_bytes, virtual_size(src), self.size())
@@ -165,6 +169,9 @@ class FileDisk(Disk):
         qemu_img("convert", "-f", src_fmt, "-O", "qcow2", src, self.path)
         if virtual_size(self.path) < size_bytes:
             qemu_img("resize", self.path, str(size_bytes))
+
+    def create_empty(self, size_bytes):
+        qemu_img("create", "-f", "qcow2", self.path, str(size_bytes))
 
     def replace_from(self, src, src_fmt, size_bytes):
         part = self.path + ".restore"
