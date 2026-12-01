@@ -179,6 +179,7 @@ async def export_vm(uuid: str):
         EXPORTS.pop(k, None)
     EXPORTS[ticket] = {"uuid": uuid, "files": info["files"], "expires": now + EXPORT_TTL}
     return {"ticket": ticket, "snapshots": info["snapshots"],
+            "snapshots_portable": info.get("snapshots_portable", True),
             "files": [{"name": n, "size": os.path.getsize(p)} for n, p in info["files"].items()]}
 
 
@@ -193,7 +194,9 @@ async def export_file(ticket: str, name: str):
 
 @app.delete("/export/{ticket}", dependencies=[Depends(auth)])
 async def export_revoke(ticket: str):
-    EXPORTS.pop(ticket, None)
+    t = EXPORTS.pop(ticket, None)
+    if t and hasattr(driver, "export_cleanup"):  # copia temporal del disco (LVM/ZFS)
+        await run_in_threadpool(driver.export_cleanup, t["uuid"])
     return {"ok": True}
 
 
@@ -264,13 +267,13 @@ async def import_vm(body: ImportIn):
     def job():
         files = _download(body)
         try:
-            driver.define_imported(VMSpec(**body.spec.model_dump()), body.snapshots, body.start)
+            res = driver.define_imported(VMSpec(**body.spec.model_dump()), body.snapshots, body.start) or {}
         except Exception:
             for p in files:
                 if os.path.exists(p):
                     os.remove(p)
             raise
-        return {"ok": True, "files": len(files)}
+        return {"ok": True, "files": len(files), **res}
     return {"job_id": start_job(uuid, job)}
 
 
@@ -391,8 +394,8 @@ async def snapshot_create(uuid: str, body: SnapshotIn):
 @app.post("/vms/{uuid}/snapshots/{name}/revert", dependencies=[Depends(auth)])
 async def snapshot_revert(uuid: str, name: str):
     await run_in_threadpool(flush_traffic, valid_uuid(uuid))
-    await run_in_threadpool(_locked, uuid, driver.snapshot_revert, uuid, name)
-    return {"ok": True}
+    removed = await run_in_threadpool(_locked, uuid, driver.snapshot_revert, uuid, name)
+    return {"ok": True, "removed": removed or []}  # snapshots destruidos al volver (ZFS)
 
 
 @app.delete("/vms/{uuid}/snapshots/{name}", dependencies=[Depends(auth)])

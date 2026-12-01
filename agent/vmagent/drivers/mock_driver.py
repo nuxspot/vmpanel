@@ -30,7 +30,7 @@ class MockDriver:
         return {"driver": "mock", "hostname": "mock-node", "cpu_model": "Mock CPU", "cpus": 16,
                 "ram_mb": 65536, "ram_free_mb": 65536 - sum(v["ram_mb"] for v in vms.values()),
                 "disk_total_gb": 2000, "disk_free_gb": 2000 - sum(v["disk_gb"] for v in vms.values()),
-                "libvirt_version": 0, "vms": len(vms)}
+                "libvirt_version": 0, "vms": len(vms), "storage": "qcow2 (simulado)"}
 
     def list_templates(self):
         return ["ubuntu-24.04.img", "ubuntu-22.04.img", "debian-12.qcow2", "almalinux-9.qcow2"]

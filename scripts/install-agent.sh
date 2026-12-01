@@ -4,6 +4,10 @@
 #      sudo PANEL_IP=1.2.3.4 CREATE_BRIDGE=1 ./scripts/install-agent.sh   (crea también el bridge br0)
 # Variables: PORT (8443), BRIDGE (br0), IFACE (interfaz física para el bridge; por defecto la de la ruta
 #            por defecto), CREATE_BRIDGE=1, SKIP_KVM_CHECK=1 (no recomendado: las VMs no arrancarán sin KVM)
+# Discos de las VMs (por defecto archivos qcow2 en /var/lib/vmpanel/disks):
+#   STORAGE=lvm LVM_VG=vg0 LVM_THINPOOL=vmpool [LVM_THINPOOL_SIZE=90%FREE]   LVM thin (con snapshots)
+#   STORAGE=lvm LVM_VG=vg0                                                   LVM normal (sin snapshots)
+#   STORAGE=zfs ZFS_DATASET=tank/vmpanel                                     zvols de ZFS (con snapshots)
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root (sudo)"; exit 1; }
 
@@ -14,6 +18,38 @@ CREATE_BRIDGE="${CREATE_BRIDGE:-0}"
 SKIP_KVM_CHECK="${SKIP_KVM_CHECK:-0}"
 CPUINFO="${CPUINFO:-/proc/cpuinfo}"  # configurable solo para pruebas
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STORAGE="${STORAGE:-}"            # vacío = no cambiar (en una instalación nueva: file)
+LVM_VG="${LVM_VG:-}"
+LVM_THINPOOL="${LVM_THINPOOL:-}"
+LVM_THINPOOL_SIZE="${LVM_THINPOOL_SIZE:-}"
+ZFS_DATASET="${ZFS_DATASET:-}"
+LVM_CONF="${LVM_CONF:-/etc/lvm/lvm.conf}"  # configurable solo para pruebas
+
+case "$STORAGE" in
+  ""|file) ;;
+  lvm) [ -n "$LVM_VG" ] || { echo "STORAGE=lvm necesita LVM_VG (grupo de volúmenes)"; exit 1; } ;;
+  zfs) [ -n "$ZFS_DATASET" ] || { echo "STORAGE=zfs necesita ZFS_DATASET (p. ej. tank/vmpanel)"; exit 1; } ;;
+  *) echo "STORAGE debe ser file, lvm o zfs"; exit 1 ;;
+esac
+
+LVM_FILTER='"r|^/dev/zd[0-9]|", "r|^/dev/zvol/|", "r|^/dev/mapper/.*-vm--[0-9a-f]{8}--|", "r|^/dev/[^/]+/vm-[0-9a-f]{8}-|", "r|^/dev/disk/by-id/dm-.*-vm--[0-9a-f]{8}--|"'
+# El nodo no debe leer el LVM que haya DENTRO de los discos de las VMs (lo activaría y podría bloquearlos o
+# dañarlos): se excluyen los volúmenes vm-* y los zvols del escaneo de LVM.
+lvm_protect_guests() {
+  local conf="$1"
+  [ -f "$conf" ] || return 0
+  grep -q "vmpanel: discos de las VMs" "$conf" && return 0
+  if grep -Eq '^[[:space:]]*global_filter[[:space:]]*=' "$conf"; then
+    echo "    AVISO: $conf ya tiene global_filter. Añade a mano el rechazo de los discos de las VMs:"
+    echo "           $LVM_FILTER"
+    return 0
+  fi
+  # sin «a|.*|» final: aceptaría el volumen por otro de sus nombres (/dev/dm-N); lo que no casa se acepta igual
+  local esc
+  esc="$(printf '%s' "$LVM_FILTER" | sed 's/[\/&|]/\\&/g')"
+  sed -i "0,/^devices {/s//devices {\\n\\t# vmpanel: discos de las VMs (no escanear el LVM de dentro de las VMs)\\n\\tglobal_filter = [ $esc ]/" "$conf"
+  echo "    LVM del nodo protegido: no leerá el LVM de dentro de las VMs"
+}
 
 kvm_fail() {
   echo
@@ -58,6 +94,28 @@ apt-get install -y -q qemu-system-x86 qemu-utils libvirt-daemon-system libvirt-c
   python3-libvirt python3-venv cloud-image-utils cpu-checker openssl iptables iproute2
 systemctl enable --now libvirtd
 
+# ---------- almacenamiento LVM / ZFS ----------
+if [ "$STORAGE" = "lvm" ]; then
+  echo "==> Almacenamiento LVM ($LVM_VG${LVM_THINPOOL:+, thin pool $LVM_THINPOOL})"
+  apt-get install -y -q lvm2 thin-provisioning-tools
+  vgs "$LVM_VG" >/dev/null 2>&1 || { echo "ERROR: no existe el grupo de volúmenes $LVM_VG (créalo con vgcreate)"; exit 1; }
+  if [ -n "$LVM_THINPOOL" ] && ! lvs "$LVM_VG/$LVM_THINPOOL" >/dev/null 2>&1; then
+    [ -n "$LVM_THINPOOL_SIZE" ] || { echo "ERROR: no existe el thin pool $LVM_VG/$LVM_THINPOOL. Créalo, o indica LVM_THINPOOL_SIZE (p. ej. 90%FREE o 500G)"; exit 1; }
+    case "$LVM_THINPOOL_SIZE" in
+      *%*) lvcreate -y --type thin-pool -l "$LVM_THINPOOL_SIZE" -n "$LVM_THINPOOL" "$LVM_VG" ;;
+      *)   lvcreate -y --type thin-pool -L "$LVM_THINPOOL_SIZE" -n "$LVM_THINPOOL" "$LVM_VG" ;;
+    esac
+  fi
+  lvm_protect_guests "$LVM_CONF"
+elif [ "$STORAGE" = "zfs" ]; then
+  echo "==> Almacenamiento ZFS ($ZFS_DATASET)"
+  apt-get install -y -q zfsutils-linux
+  zpool list "${ZFS_DATASET%%/*}" >/dev/null 2>&1 || { echo "ERROR: no existe el pool ZFS ${ZFS_DATASET%%/*} (créalo con zpool create)"; exit 1; }
+  zfs list "$ZFS_DATASET" >/dev/null 2>&1 || zfs create -p "$ZFS_DATASET"
+  apt-get install -y -q lvm2 >/dev/null 2>&1 || true
+  lvm_protect_guests "$LVM_CONF"
+fi
+
 # ---------- 3. ¿Funciona KVM de verdad? ----------
 if [ "$SKIP_KVM_CHECK" != "1" ]; then
   if grep -qw vmx /proc/cpuinfo; then modprobe kvm_intel 2>/dev/null || true; else modprobe kvm_amd 2>/dev/null || true; fi
@@ -90,6 +148,17 @@ VMAGENT_TEMPLATE_DIR=/var/lib/vmpanel/templates
 VMAGENT_BACKUP_DIR=/var/lib/vmpanel/backups
 ENV
   chmod 600 /etc/vmpanel/agent.env
+fi
+
+set_env() {  # clave=valor en agent.env (sustituye o añade)
+  if grep -q "^$1=" /etc/vmpanel/agent.env; then sed -i "s|^$1=.*|$1=$2|" /etc/vmpanel/agent.env
+  else echo "$1=$2" >> /etc/vmpanel/agent.env; fi
+}
+if [ -n "$STORAGE" ]; then
+  set_env VMAGENT_STORAGE "$STORAGE"
+  set_env VMAGENT_LVM_VG "$LVM_VG"
+  set_env VMAGENT_LVM_THINPOOL "$LVM_THINPOOL"
+  set_env VMAGENT_ZFS_DATASET "$ZFS_DATASET"
 fi
 
 NODE_IP="$(hostname -I | awk '{print $1}')"

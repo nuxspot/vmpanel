@@ -230,9 +230,19 @@ def load_manifest(raw: bytes) -> dict:
 
 
 # ---------------- lectura del disco ----------------
+def _raw_size(path: str) -> int:
+    """Tamaño de un archivo o de un dispositivo de bloque (LVM, zvol: getsize daría 0)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.lseek(fd, 0, os.SEEK_END)
+    finally:
+        os.close(fd)
+
+
 def _raw_extents(path: str) -> list[tuple[int, int, int]]:
-    """Zonas con datos de un archivo raw (salta los huecos): [(inicio, longitud, offset_en_archivo)]."""
-    size, out = os.path.getsize(path), []
+    """Zonas con datos de un archivo raw (salta los huecos): [(inicio, longitud, offset_en_archivo)].
+    En un dispositivo de bloque no hay huecos que saltar: se lee entero (los bloques a cero no se guardan)."""
+    size, out = _raw_size(path), []
     fd = os.open(path, os.O_RDONLY)
     try:
         pos = 0
@@ -288,7 +298,7 @@ class DiskReader:
             else:
                 self.size, self.extents = r
         if fmt == "raw":
-            self.size, self.extents = os.path.getsize(path), _raw_extents(path)
+            self.size, self.extents = _raw_size(path), _raw_extents(path)
         self.f = open(path, "rb")
 
     def chunks(self, chunk_size: int):

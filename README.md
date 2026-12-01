@@ -129,12 +129,49 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 5. **Usuarios → Añadir**: crea la cuenta del cliente.
 6. **Servidores virtuales → Crear servidor**.
 
+## Almacenamiento: qcow2, LVM o ZFS
+
+Cada nodo elige dónde se crean los discos de las VMs nuevas:
+
+| | qcow2 (por defecto) | LVM thin | LVM normal | ZFS (zvol) |
+|---|---|---|---|---|
+| Disco | archivo en `/var/lib/vmpanel/disks` | volumen thin (solo ocupa lo escrito) | volumen de tamaño fijo | zvol disperso |
+| Rendimiento | bueno | mejor (sin capa qcow2) | mejor | mejor |
+| Snapshots | internos, **con RAM** si está encendida | del volumen, al instante (solo disco) | ❌ | del volumen, al instante (solo disco) |
+| Volver a un snapshot | a cualquiera | a cualquiera | — | **solo al último**: los posteriores se borran |
+
+Se configura al instalar el agente (el grupo de volúmenes o el pool de ZFS tienen que existir):
+
+```bash
+sudo PANEL_IP=1.2.3.4 STORAGE=lvm LVM_VG=vg0 LVM_THINPOOL=vmpool LVM_THINPOOL_SIZE=90%FREE ./scripts/install-agent.sh
+```
+
+```bash
+sudo PANEL_IP=1.2.3.4 STORAGE=zfs ZFS_DATASET=tank/vmpanel ./scripts/install-agent.sh
+```
+
+- `LVM_THINPOOL_SIZE` crea el thin pool si no existe (`90%FREE` o un tamaño como `500G`). Sin `LVM_THINPOOL`
+  se usa LVM normal: cada disco reserva todo su tamaño y se borra a ceros al crearlo (puede tardar).
+- El instalador añade un `global_filter` a `/etc/lvm/lvm.conf` para que el nodo **no lea el LVM que haya dentro
+  de los discos de las VMs**; si no, lo activaría al arrancar y podría bloquear o dañar esos discos. Los zvols se
+  crean con `volmode=dev` (el nodo no lee sus particiones).
+- Los snapshots de LVM/ZFS se toman con los sistemas de archivos de la VM **congelados** un instante (agente de
+  QEMU), así quedan coherentes; sin agente son como un corte de luz. Al volver a uno, la VM se reinicia.
+- **Las VMs que ya existen siguen donde están**: el panel lee de su definición dónde está cada disco. Para pasar
+  una VM al almacenamiento nuevo, reinstálala o migrala a otro nodo.
+- **Migrar entre nodos** funciona entre almacenamientos distintos (qcow2 ↔ LVM ↔ ZFS). Los snapshots solo viajan
+  de qcow2 a qcow2; en los demás casos se eliminan (el panel lo indica en la tarea). Con LVM/ZFS el origen vuelca
+  el disco a un qcow2 temporal en `/var/lib/vmpanel/disks`: necesita espacio libre allí para los datos del disco.
+- Los backups (completos e incrementales), el modo rescate, las ISOs y el cambio de plan funcionan igual. Al ampliar
+  el disco en caliente, primero se amplía el volumen y luego se avisa a la VM.
+- El espacio libre que muestra el panel es el del thin pool, el grupo de volúmenes o el dataset de ZFS.
+
 ## Snapshots y backups
 
 | | Snapshots | Backups |
 |---|---|---|
-| Qué son | Instantáneas internas qcow2 (libvirt) dentro del disco de la VM | Copia del disco en `/var/lib/vmpanel/backups/<uuid>/` del nodo: incremental (por defecto) o completa |
-| Con la VM encendida | Guardan también la RAM (la VM se pausa unos segundos) | En caliente con `backupBegin` de libvirt, sin parar la VM |
+| Qué son | Instantáneas internas qcow2 (libvirt) dentro del disco de la VM, o del volumen con LVM thin / ZFS | Copia del disco en `/var/lib/vmpanel/backups/<uuid>/` del nodo: incremental (por defecto) o completa |
+| Con la VM encendida | qcow2: guardan también la RAM (la VM se pausa unos segundos); LVM/ZFS: solo el disco | En caliente con `backupBegin` de libvirt, sin parar la VM |
 | Velocidad | Segundos | Minutos (depende del tamaño del disco) |
 | Protegen de un fallo del disco o del nodo | ❌ | ✅ si el directorio de backups está en otro disco o en un NFS |
 | Al reinstalar | Se pierden | Se conservan |
@@ -494,6 +531,9 @@ La documentación de la API está en `/api/docs`.
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
 | `VMAGENT_STORAGE_DIR` / `VMAGENT_TEMPLATE_DIR` | `/var/lib/vmpanel/{disks,templates}` | Discos de las VMs e imágenes base |
+| `VMAGENT_STORAGE` | `file` | Discos de las VMs nuevas: `file` (qcow2), `lvm` o `zfs` |
+| `VMAGENT_LVM_VG` / `VMAGENT_LVM_THINPOOL` | — | Grupo de volúmenes y thin pool (sin thin pool = LVM normal, sin snapshots) |
+| `VMAGENT_ZFS_DATASET` | — | Dataset de ZFS donde se crean los zvols (p. ej. `tank/vmpanel`) |
 | `VMAGENT_BACKUP_DIR` | `/var/lib/vmpanel/backups` | Destino de los backups (mejor en otro disco o en un NFS) |
 | `VMAGENT_TRAFFIC_FILE` | `/var/lib/vmpanel/traffic.json` | Totales de tráfico acumulados por VM |
 | `VMAGENT_TRAFFIC_INTERVAL` | `60` | Segundos entre lecturas de los contadores de red |
@@ -509,7 +549,7 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Backups remotos (S3 / SFTP).
 - [x] Avisos por email.
 - [x] Backups incrementales (deduplicados por bloques) y descarga de backups por el cliente.
-- [ ] Almacenamiento LVM/ZFS (ahora son archivos qcow2).
+- [x] Almacenamiento LVM (thin o normal) y ZFS, además de qcow2.
 - [x] Contador de tráfico mensual con limitación o suspensión automática.
 - [ ] Ciclo de facturación por VM (ahora es el mes natural).
 - [x] MAC virtual por IP (Hetzner, OVH…).

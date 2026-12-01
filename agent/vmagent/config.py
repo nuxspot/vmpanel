@@ -16,3 +16,8 @@ ROUTED_STATE = os.environ.get("VMAGENT_ROUTED_STATE", "/var/lib/vmpanel/routed-s
 ROUTED_INTERVAL = int(os.environ.get("VMAGENT_ROUTED_INTERVAL", "10"))
 DEFAULT_BRIDGE = os.environ.get("VMAGENT_BRIDGE", "br0")
 VNC_LISTEN = "127.0.0.1"  # nunca exponer VNC directamente: se accede vía proxy websocket
+# discos de las VMs nuevas: file (qcow2 en STORAGE_DIR) | lvm | zfs
+STORAGE = os.environ.get("VMAGENT_STORAGE", "file")
+LVM_VG = os.environ.get("VMAGENT_LVM_VG", "")
+LVM_THINPOOL = os.environ.get("VMAGENT_LVM_THINPOOL", "")   # vacío = LVM normal (sin snapshots)
+ZFS_DATASET = os.environ.get("VMAGENT_ZFS_DATASET", "")     # p. ej. tank/vmpanel

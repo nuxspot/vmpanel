@@ -1,4 +1,4 @@
-"""Driver KVM vía libvirt. Discos qcow2 en STORAGE_DIR, plantillas cloud en TEMPLATE_DIR."""
+"""Driver KVM vía libvirt. Discos qcow2, LVM o ZFS (ver storage.py), plantillas cloud en TEMPLATE_DIR."""
 import copy
 import json
 import logging
@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import libvirt  # python3-libvirt
 
-from .. import config, guest, guestnet, nwfilters, routing
+from .. import config, guest, guestnet, nwfilters, routing, storage
 from ..cloudinit import build_seed_iso
 from .base import (DriverError, VMSpec, backup_path, check_snap_name, migration_files, qemu_img,
                    virtual_size)
@@ -55,6 +55,35 @@ class LibvirtDriver:
         return (os.path.join(config.STORAGE_DIR, f"{uuid}.qcow2"),
                 os.path.join(config.STORAGE_DIR, f"{uuid}-seed.iso"))
 
+    def _disk(self, uuid, dom=None) -> storage.Disk:
+        """El disco de la VM según su definición (en modo rescate, la guardada antes de entrar)."""
+        saved = self._rescue_paths(uuid)[2]
+        xml = None
+        if os.path.exists(saved):
+            with open(saved) as f:
+                xml = f.read()
+        elif dom is not None:
+            xml = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
+        else:
+            conn = self._conn()
+            try:
+                xml = conn.lookupByName(_dom_name(uuid)).XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
+            except libvirt.libvirtError:
+                pass
+            finally:
+                conn.close()
+        if xml is None:
+            found = storage.probe(uuid)
+            if not found:
+                raise DriverError("disco de la VM no encontrado en el nodo")
+            return found[0]
+        for d in ET.fromstring(xml).findall("./devices/disk[@device='disk']"):
+            if d.find("target").get("dev") == "vda":
+                src = d.find("source")
+                block = d.get("type") == "block"
+                return storage.from_source(uuid, src.get("dev" if block else "file"), block)
+        raise DriverError("la VM no tiene disco vda")
+
     def _template_path(self, template):
         if not SAFE_NAME.match(template):
             raise DriverError("nombre de plantilla inválido")
@@ -69,12 +98,12 @@ class LibvirtDriver:
         try:
             model, mem_mb, cpus, *_ = conn.getInfo()
             free_mem = conn.getFreeMemory() // (1024 * 1024)
-            st = os.statvfs(config.STORAGE_DIR)
+            space = storage.node_space()
             return {
                 "driver": "libvirt", "hostname": conn.getHostname(), "cpu_model": model,
                 "cpus": cpus, "ram_mb": mem_mb, "ram_free_mb": free_mem,
-                "disk_total_gb": st.f_blocks * st.f_frsize // 1024**3,
-                "disk_free_gb": st.f_bavail * st.f_frsize // 1024**3,
+                "disk_total_gb": space["total_gb"], "disk_free_gb": space["free_gb"],
+                "storage": storage.storage_label(),
                 "libvirt_version": conn.getLibVersion(),
                 "vms": len(conn.listAllDomains()),
             }
@@ -87,15 +116,16 @@ class LibvirtDriver:
 
     # ---------- ciclo de vida ----------
     def _prepare_disks(self, spec: VMSpec):
-        disk, seed = self._paths(spec.uuid)
+        _, seed = self._paths(spec.uuid)
         tpl = self._template_path(spec.template)
-        # copia completa (no backing file) para que la VM no dependa de la plantilla
-        subprocess.run(["qemu-img", "convert", "-O", "qcow2", tpl, disk], check=True, capture_output=True)
-        subprocess.run(["qemu-img", "resize", disk, f"{spec.disk_gb}G"], check=True, capture_output=True)
+        disk = storage.default_disk(spec.uuid)
+        if disk.exists():  # restos de un intento anterior de crear esta misma VM
+            disk.delete_all()
+        disk.create_from(tpl, storage.image_format(tpl), spec.disk_gb * 1024**3)
         build_seed_iso(spec, seed)
         return disk, seed
 
-    def _domain_xml(self, spec: VMSpec, disk: str, seed: str) -> str:
+    def _domain_xml(self, spec: VMSpec, disk: storage.Disk, seed: str) -> str:
         bridge = spec.bridge or config.DEFAULT_BRIDGE
         routed = spec.network_mode == "routed"
         if routed and not ((spec.ip and spec.gateway) or (spec.ip6 and spec.gateway6)):
@@ -135,11 +165,7 @@ class LibvirtDriver:
   <on_poweroff>destroy</on_poweroff><on_reboot>restart</on_reboot><on_crash>restart</on_crash>
   <devices>
     <emulator>/usr/bin/qemu-system-x86_64</emulator>
-    <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2' cache='none' discard='unmap'/>
-      <source file={quoteattr(disk)}/>
-      <target dev='vda' bus='virtio'/>
-    </disk>
+    {disk.disk_xml()}
     <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
       <source file={quoteattr(seed)}/>
@@ -284,7 +310,6 @@ class LibvirtDriver:
         try:
             dom = self._dom(conn, uuid)
             original = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
-            disk, _ = self._paths(uuid)
             qemu_img("create", "-f", "qcow2", "-b", tpl, "-F", fmt, rdisk)
             if virtual_size(rdisk) < 10 * 1024**3:
                 qemu_img("resize", rdisk, "10G")
@@ -293,9 +318,11 @@ class LibvirtDriver:
             disks = {d.find("target").get("dev"): d for d in root.findall("./devices/disk")}
             vdb = copy.deepcopy(disks["vda"])          # el disco del cliente, intacto, como segundo disco
             vdb.find("target").set("dev", "vdb")
-            disks["vda"].find("source").set("file", rdisk)
             devices = root.find("devices")
-            devices.insert(list(devices).index(disks["vda"]) + 1, vdb)
+            idx = list(devices).index(disks["vda"])
+            devices.remove(disks["vda"])                # vda: el sistema de rescate (qcow2 sobre la plantilla)
+            devices.insert(idx, ET.fromstring(storage.FileDisk(uuid, rdisk).disk_xml()))
+            devices.insert(idx + 1, vdb)
             src = disks["sda"].find("source")
             if src is None:
                 src = ET.SubElement(disks["sda"], "source")
@@ -348,24 +375,54 @@ class LibvirtDriver:
         return [d.find("target").get("dev") for d in root.findall("./devices/disk[@device='cdrom']")]
 
     # ---------- migración entre nodos ----------
+    def _export_tmp(self, uuid: str) -> str:
+        return os.path.join(config.STORAGE_DIR, f"{uuid}-export.qcow2")
+
     def export_prepare(self, uuid: str) -> dict:
-        """La VM debe estar apagada. Devuelve sus archivos y la definición de sus snapshots."""
+        """La VM debe estar apagada. Devuelve sus archivos y la definición de sus snapshots.
+        Con LVM/ZFS el disco se vuelca a un qcow2 temporal (el destino puede usar otro almacenamiento);
+        los snapshots de volumen no viajan."""
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
             if dom.isActive():
                 raise DriverError("la VM tiene que estar apagada para exportarla")
-            snaps = [s.getXMLDesc(0) for s in dom.listAllSnapshots()]
+            disk = self._disk(uuid, dom)
+            snaps = [s.getXMLDesc(0) for s in dom.listAllSnapshots()] if disk.snapshots == "internal" else []
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
         finally:
             conn.close()
-        return {"files": migration_files(uuid), "snapshots": snaps}
+        files = migration_files(uuid)
+        portable = True
+        if disk.kind != "file":
+            tmp = self._export_tmp(uuid)
+            qemu_img("convert", "-f", "raw", "-O", "qcow2", disk.path, tmp + ".part")
+            os.replace(tmp + ".part", tmp)
+            files["disk.qcow2"] = tmp
+            portable = disk.snapshots != "volume" or not disk.snap_names()
+        return {"files": files, "snapshots": snaps, "snapshots_portable": portable}
 
-    def define_imported(self, spec: VMSpec, snapshots: list[str], start: bool):
-        """Tras copiar los archivos: definir la VM, redefinir sus snapshots (viven dentro del qcow2) y arrancarla."""
-        disk, seed = self._paths(spec.uuid)
-        qemu_img("check", disk)
+    def export_cleanup(self, uuid: str):
+        for p in (self._export_tmp(uuid), self._export_tmp(uuid) + ".part"):
+            if os.path.exists(p):
+                os.remove(p)
+
+    def define_imported(self, spec: VMSpec, snapshots: list[str], start: bool) -> dict:
+        """Tras copiar los archivos: pasar el disco al almacenamiento de este nodo, definir la VM, redefinir
+        sus snapshots (si siguen siendo qcow2: viven dentro del archivo) y arrancarla."""
+        received, seed = self._paths(spec.uuid)
+        qemu_img("check", received)
+        disk = storage.default_disk(spec.uuid)
+        kept = True
+        if disk.kind != "file":
+            if disk.exists():
+                disk.delete_all()
+            disk.create_from(received, "qcow2", virtual_size(received))
+            os.remove(received)
+            kept, snapshots = not snapshots, []
+        else:
+            disk = storage.FileDisk(spec.uuid, received)
         conn = self._conn()
         try:
             if spec.ip6:
@@ -378,29 +435,34 @@ class LibvirtDriver:
                 dom.create()
                 self._after_start(dom)
         except libvirt.libvirtError as e:
+            if disk.kind != "file":
+                disk.delete_all()
             raise DriverError(str(e))
         finally:
             conn.close()
+        return {"snapshots_kept": kept, "storage": disk.kind}
 
     # ---------- cambio de plan ----------
     def resize(self, uuid: str, vcpus: int, ram_mb: int, disk_gb: int, cpu_percent: int, net_speed_mbps: int) -> dict:
         """Aplica nuevos recursos. Disco: solo crecer (en caliente). CPU %/red: en caliente.
         vCPU/RAM: cambian la definición y, si la VM está encendida, se apaga ordenadamente y se arranca."""
-        disk, _ = self._paths(uuid)
         out = {"rebooted": False, "disk_grown": False, "fs_grown": False}
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
             active = bool(dom.isActive())
-            current = dom.blockInfo("vda")[0] if active else virtual_size(disk)
+            current = dom.blockInfo("vda")[0] if active else disk.size()
             target = disk_gb * 1024**3
             if target < current:
                 raise DriverError(f"no se puede reducir el disco ({current // 1024**3} GB -> {disk_gb} GB)")
             if target > current:
                 if active:
+                    if disk.live_grow_device:  # LVM/ZFS: primero el volumen, luego se avisa a QEMU
+                        disk.grow(target)
                     dom.blockResize("vda", target, libvirt.VIR_DOMAIN_BLOCK_RESIZE_BYTES)
                 else:
-                    qemu_img("resize", disk, f"{disk_gb}G")
+                    disk.grow(target)
                 out["disk_grown"] = True
 
             flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG | (libvirt.VIR_DOMAIN_AFFECT_LIVE if active else 0)
@@ -598,19 +660,23 @@ class LibvirtDriver:
 
     def delete(self, uuid: str, purge_backups: bool = True):
         conn = self._conn()
+        disks = []
         try:
             try:
                 dom = conn.lookupByName(_dom_name(uuid))
             except libvirt.libvirtError:
                 dom = None  # ya no existe
             if dom is not None:
+                disks = [self._disk(uuid, dom)]
                 if dom.isActive():
                     dom.destroy()
                 dom.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM
                                   | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA)
         finally:
             conn.close()
-        for p in (*self._paths(uuid), *self._rescue_paths(uuid)):
+        for d in disks or storage.probe(uuid):
+            d.delete_all()
+        for p in (*self._paths(uuid), *self._rescue_paths(uuid), self._export_tmp(uuid), storage.meta_path(uuid)):
             if os.path.exists(p):
                 os.remove(p)
         if purge_backups:
@@ -658,12 +724,24 @@ class LibvirtDriver:
         finally:
             conn.close()
 
-    # ---------- snapshots (internos qcow2) ----------
+    # ---------- snapshots ----------
+    # qcow2: internos (libvirt), con la RAM si la VM está encendida.
+    # LVM thin / ZFS: del volumen (solo disco); con la VM encendida se congelan los sistemas de archivos
+    # (agente de QEMU) durante el instante del snapshot. Los datos (descripción, fecha) van en un JSON.
     def snapshot_list(self, uuid: str):
         conn = self._conn()
         try:
+            dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
+            if disk.snapshots == "volume":
+                meta = storage.meta_load(uuid)
+                return [{"name": n, "state": meta.get(n, {}).get("state", "shutoff"),
+                         "created": meta.get(n, {}).get("created", 0),
+                         "description": meta.get(n, {}).get("description", "")} for n in disk.snap_names()]
+            if disk.snapshots == "none":
+                return []
             out = []
-            for snap in self._dom(conn, uuid).listAllSnapshots():
+            for snap in dom.listAllSnapshots():
                 root = ET.fromstring(snap.getXMLDesc())
                 out.append({"name": snap.getName(), "state": root.findtext("state"),
                             "created": int(root.findtext("creationTime") or 0),
@@ -677,6 +755,30 @@ class LibvirtDriver:
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
+            if disk.snapshots == "none":
+                raise DriverError("este almacenamiento no admite snapshots (LVM sin thin pool); usa backups")
+            if disk.snapshots == "volume":
+                active = bool(dom.isActive())
+                frozen = False
+                if active:
+                    try:
+                        frozen = dom.fsFreeze() > 0
+                    except libvirt.libvirtError:
+                        pass  # sin agente de QEMU: snapshot «como si se fuera la luz» (coherente a nivel de disco)
+                try:
+                    disk.snap_create(name)
+                finally:
+                    if frozen:
+                        try:
+                            dom.fsThaw()
+                        except libvirt.libvirtError as e:
+                            log.error("no se pudo descongelar %s: %s", uuid, e)
+                meta = storage.meta_load(uuid)
+                meta[name] = {"description": description[:200], "created": int(time.time()),
+                              "state": "running" if active else "shutoff"}
+                storage.meta_save(uuid, meta)
+                return
             # con la VM encendida se guarda también la RAM (checkpoint completo);
             # el CD de cloud-init es de solo lectura y se excluye
             memory = "internal" if dom.isActive() else "no"
@@ -690,17 +792,35 @@ class LibvirtDriver:
         finally:
             conn.close()
 
-    def snapshot_revert(self, uuid: str, name: str):
+    def snapshot_revert(self, uuid: str, name: str) -> list[str]:
+        """Vuelve al snapshot y deja la VM encendida. Devuelve los snapshots que se han perdido
+        (ZFS solo puede volver al último: los posteriores se destruyen)."""
         check_snap_name(name)
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
+            if disk.snapshots == "volume":
+                if name not in disk.snap_names():
+                    raise DriverError("snapshot no encontrado")
+                if dom.isActive():
+                    dom.destroy()  # solo hay disco: la VM arranca de nuevo desde él
+                removed = disk.snap_revert(name)
+                if removed:
+                    meta = storage.meta_load(uuid)
+                    for n in removed:
+                        meta.pop(n, None)
+                    storage.meta_save(uuid, meta)
+                dom.create()
+                self._after_start(dom)
+                return removed
             snap = dom.snapshotLookupByName(name)
             state = ET.fromstring(snap.getXMLDesc()).findtext("state")
             if dom.isActive() and state == "shutoff":
                 dom.destroy()  # snapshot tomado en frío: apagar antes de volver a él
             dom.revertToSnapshot(snap, libvirt.VIR_DOMAIN_SNAPSHOT_REVERT_RUNNING)
             self._after_start(dom)
+            return []
         except libvirt.libvirtError as e:
             raise DriverError(str(e))
         finally:
@@ -711,6 +831,13 @@ class LibvirtDriver:
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
+            if disk.snapshots == "volume":
+                disk.snap_delete(name)
+                meta = storage.meta_load(uuid)
+                if meta.pop(name, None) is not None:
+                    storage.meta_save(uuid, meta)
+                return
             try:
                 snap = dom.snapshotLookupByName(name)
             except libvirt.libvirtError:
@@ -723,7 +850,6 @@ class LibvirtDriver:
 
     # ---------- backups (copia completa comprimida) ----------
     def backup_create(self, uuid: str, backup_id: int):
-        disk, _ = self._paths(uuid)
         final = backup_path(uuid, backup_id)
         os.makedirs(os.path.dirname(final), mode=0o755, exist_ok=True)
         tmp, part = final + ".tmp", final + ".part"
@@ -733,12 +859,13 @@ class LibvirtDriver:
                 dom = self._dom(conn, uuid)
                 if dom.isActive():
                     self._live_backup(dom, tmp)  # en caliente, sin parar la VM
-                    source = tmp
+                    source, fmt = tmp, "qcow2"
                 else:
-                    source = disk
+                    d = self._disk(uuid, dom)
+                    source, fmt = d.path, d.fmt
             finally:
                 conn.close()
-            qemu_img("convert", "-c", "-O", "qcow2", source, part)
+            qemu_img("convert", "-c", "-f", fmt, "-O", "qcow2", source, part)
             os.replace(part, final)
         finally:
             for p in (tmp, part):
@@ -773,19 +900,19 @@ class LibvirtDriver:
     def backup_source(self, uuid: str):
         """Imagen coherente del disco para un backup incremental: el disco tal cual si la VM está apagada,
         o una copia en caliente (backup de libvirt) si está encendida. Devuelve (ruta, formato)."""
-        disk, _ = self._paths(uuid)
         tmp = os.path.join(config.BACKUP_DIR, uuid, ".live.qcow2")
         os.makedirs(os.path.dirname(tmp), mode=0o700, exist_ok=True)
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
             live = bool(dom.isActive())
             if live:
                 self._live_backup(dom, tmp)
         finally:
             conn.close()
         try:
-            yield (tmp if live else disk), "qcow2"
+            yield (tmp, "qcow2") if live else (disk.path, disk.fmt)
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -798,24 +925,16 @@ class LibvirtDriver:
 
     def restore_disk(self, uuid: str, src: str, fmt: str, disk_gb: int):
         """Sustituye el disco de la VM por la imagen src (formato explícito: nunca se adivina)."""
-        disk, _ = self._paths(uuid)
-        part = disk + ".restore"
         conn = self._conn()
         try:
             dom = self._dom(conn, uuid)
+            disk = self._disk(uuid, dom)
             if dom.isActive():
                 dom.destroy()
             # los snapshots internos viven en el disco que se va a sustituir
             for snap in dom.listAllSnapshots():
                 snap.delete(libvirt.VIR_DOMAIN_SNAPSHOT_DELETE_METADATA_ONLY)
-            try:
-                qemu_img("convert", "-f", fmt, "-O", "qcow2", src, part)
-                if virtual_size(part) < disk_gb * 1024**3:
-                    qemu_img("resize", part, f"{disk_gb}G")
-                os.replace(part, disk)
-            finally:
-                if os.path.exists(part):
-                    os.remove(part)
+            disk.replace_from(src, fmt, disk_gb * 1024**3)  # LVM/ZFS: también borra sus snapshots
             dom.create()
             self._after_start(dom)
         except libvirt.libvirtError as e:

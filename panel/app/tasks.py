@@ -492,8 +492,14 @@ def h_snapshot_create(ctx: Ctx):
 @handler("snapshot_revert", on_fail=_mark_failed(Snapshot, {"status": "ready"}))
 def h_snapshot_revert(ctx: Ctx):
     vm, snap = ctx.vm, ctx.db.get(Snapshot, ctx.params["id"])
-    agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots/{snap.name}/revert", timeout=600)
+    res = agent_client.call(vm.node, "POST", f"/vms/{vm.uuid}/snapshots/{snap.name}/revert", timeout=600)
     snap.status, vm.status = "ready", "running"
+    removed = set(res.get("removed") or [])  # ZFS: volver a uno destruye los posteriores
+    for s in list(vm.snapshots):
+        if s.name in removed:
+            ctx.db.delete(s)
+    if removed:
+        ctx.note(f"ZFS solo vuelve al último snapshot: se han eliminado los {len(removed)} posteriores")
     ctx.db.commit()
 
 
@@ -679,7 +685,8 @@ def h_migrate(ctx: Ctx):
     # 3. exportar (ticket temporal) e importar en el destino
     if "ticket" not in ctx.state:
         exp = agent_client.call(src, "POST", f"/vms/{vm.uuid}/export", timeout=60)
-        ctx.save(ticket=exp["ticket"], files=exp["files"], snapshots=exp["snapshots"])
+        ctx.save(ticket=exp["ticket"], files=exp["files"], snapshots=exp["snapshots"],
+                 snapshots_portable=exp.get("snapshots_portable", True))
     if not ctx.state.get("ips_switched"):
         for old_id, new_id in ctx.state["new_ips"]:
             db.get(IPAddress, old_id).vm_id = None
@@ -690,9 +697,14 @@ def h_migrate(ctx: Ctx):
     spec.update(bridge=tgt.bridge, password=None, ssh_key=None)
     body = {"source_url": src.api_url, "source_cert": src.tls_cert or None, "ticket": ctx.state["ticket"],
             "files": ctx.state["files"], "snapshots": ctx.state["snapshots"], "spec": spec, "start": was_running}
-    ctx.job("import", tgt, "POST", "/vms/import", body, timeout=24 * 3600)
+    imp = ctx.job("import", tgt, "POST", "/vms/import", body, timeout=24 * 3600)
     # 4. éxito: la VM vive en el destino
     vm.node_id, vm.traffic_in_seen, vm.traffic_out_seen = tgt.id, 0, 0
+    lost_snaps = not (ctx.state.get("snapshots_portable", True) and imp.get("snapshots_kept", True))
+    lost_note = ""
+    if lost_snaps and vm.snapshots:  # snapshots de LVM/ZFS (o hacia LVM/ZFS): no se pueden trasladar
+        lost_note = f" · {len(vm.snapshots)} snapshot(s) no se pueden migrar entre estos almacenamientos y se han eliminado"
+        vm.snapshots.clear()
     db.commit()
     try:
         agent_client.call(src, "DELETE", f"/export/{ctx.state['ticket']}")
@@ -713,4 +725,4 @@ def h_migrate(ctx: Ctx):
         else:
             note += " (pendientes de aplicar al encenderla)"
     vm.status = "running" if was_running else "stopped"
-    ctx.note(note)
+    ctx.note(note + lost_note)

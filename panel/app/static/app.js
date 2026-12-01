@@ -716,7 +716,7 @@ function checkHealth(nodes) {
     const h = await api("GET", `/admin/nodes/${n.id}/health`).catch((e) => ({ online: false, error: e.message }));
     const el = $(`#health-${n.id}`); if (!el) return;
     el.innerHTML = h.online
-      ? `${badge("running", "live", "online")} <span class="muted" style="font-size:12px">${h.cpus} CPU · ${fmtMB(h.ram_free_mb)} libres · ${h.disk_free_gb} GB libres</span>`
+      ? `${badge("running", "live", "online")} <span class="muted" style="font-size:12px">${h.cpus} CPU · ${fmtMB(h.ram_free_mb)} libres · ${h.disk_free_gb} GB libres${h.storage ? " (" + esc(h.storage) + ")" : ""}</span>`
       : `<span class="badge error" title="${esc(h.error)}">offline</span>`;
   });
 }
