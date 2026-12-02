@@ -69,7 +69,7 @@ const fmtGB = (b) => (b >= 1024 ** 4 ? (b / 1024 ** 4).toFixed(2) + " TB" : (b /
 
 // Barras apiladas por día (entrada abajo, salida arriba). Un solo eje, rejilla tenue, tooltip por día.
 function trafficChart(days) {
-  const max = Math.max(...days.map((d) => d.in + d.out), 1);
+  const max = Math.max(...days.map((d) => d.in + d.out), 3072);  // sin tráfico: escala de 1 KB (no «1 B» repetido)
   // escala "bonita" en la misma unidad que se muestra (KB/MB/GB/TB, base 1024): 1, 2, 2.5 o 5 × 10^n
   const raw = max / 3, unit = 1024 ** Math.max(0, Math.min(4, Math.floor(Math.log(raw) / Math.log(1024))));
   const r = raw / unit, pow = 10 ** Math.floor(Math.log10(r));
@@ -415,14 +415,15 @@ async function viewVM(id) {
   const render = () => {
     const locked = busy() || (vm.suspended && !ME.is_admin);
     const diskLocked = locked || vm.rescue;  // en modo rescate: nada que toque el disco o su definición
+    const ct = vm.virt === "lxc";  // contenedor: sin consola VNC, ISOs, rescate ni migración en caliente
     shell(ME.is_admin && vm.user_id !== ME.id ? "/admin/vms" : "/", `
-      <div class="row between"><h1>${esc(vm.hostname)} ${vmBadges(vm)}</h1>
+      <div class="row between"><h1>${esc(vm.hostname)} ${vmBadges(vm)}${ct ? " " + badge("stopped", "", "contenedor LXC") : ""}</h1>
       <div class="row">
         <button class="btn" data-act="start" ${locked || vm.status === "running" ? "disabled" : ""}>▶ Encender</button>
         <button class="btn" data-act="reboot" ${locked ? "disabled" : ""}>↻ Reiniciar</button>
         <button class="btn" data-act="shutdown" ${locked || vm.status !== "running" ? "disabled" : ""}>⏻ Apagar</button>
         <button class="btn danger" data-act="stop" ${locked || vm.status !== "running" ? "disabled" : ""}>■ Forzar apagado</button>
-        <button class="btn primary" id="console" ${locked || vm.status !== "running" ? "disabled" : ""}>🖥 Consola VNC</button>
+        ${ct ? "" : `<button class="btn primary" id="console" ${locked || vm.status !== "running" ? "disabled" : ""}>🖥 Consola VNC</button>`}
       </div></div>
       ${vm.suspended ? `<div class="card" style="border-color:var(--err)">Este servidor está suspendido. Contacta con soporte.</div>` : ""}
       ${vm.rescue ? `<div class="notice err" style="margin:0 0 18px">🛟 <b>Modo rescate activo.</b> Entra por SSH a ${esc(vm.ipv4 || vm.ipv6 || "su IP")} como root
@@ -446,12 +447,12 @@ async function viewVM(id) {
           <div>Recursos</div><div>${vm.vcpus} vCPU · ${fmtMB(vm.ram_mb)} RAM · ${vm.disk_gb} GB disco</div>
           <div>Red</div><div>${vm.net_speed_mbps ? vm.net_speed_mbps + " Mbit/s" : "sin límite"}</div>
           <div>Usuario SSH</div><div><span class="mono">root</span> <button class="btn sm" id="rootpw" ${diskLocked || vm.status !== "running" ? "disabled" : ""}>Cambiar contraseña</button></div>
-          <div>Agente QEMU</div><div id="guest" class="muted">${vm.status === "running" ? "comprobando…" : "—"}</div>
+          <div>${ct ? "Instalado" : "Agente QEMU"}</div><div id="guest" class="muted">${vm.status === "running" ? "comprobando…" : "—"}</div>
           ${ME.is_admin ? `<div>Nodo</div><div>${esc(vm.node)}</div><div>Cliente</div><div>${esc(vm.user)}</div><div>UUID</div><div class="mono" style="font-size:12px">${esc(vm.uuid)}</div><div>Modo de red</div><div>${vm.network_mode === "routed" ? "enrutada (sin bridge)" : "bridge"}</div><div>MAC</div><div class="mono" style="font-size:12px">${esc(vm.mac)}${vm.mac_pending ? `<div style="font-family:system-ui;color:var(--warn)">⚠ su IP tiene otra MAC virtual (se aplica reiniciando la VM).${ME.is_admin && !locked && vm.status === "running" ? ` <button class="btn sm" data-applynet>Aplicar ahora sin reinstalar</button>` : ""}</div>` : ""}</div>` : ""}
         </div></div>
         <div class="card"><h2>Reinstalar sistema operativo</h2>
           <p class="muted">Se borrarán todos los datos del disco.</p><form id="reinstall">
-          <label>Sistema operativo</label><select name="template_id" data-int>${templates.map((t) => `<option value="${t.id}" ${t.id === vm.template_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+          <label>Sistema operativo</label><select name="template_id" data-int>${templates.filter((t) => (t.virt || "kvm") === (vm.virt || "kvm")).map((t) => `<option value="${t.id}" ${t.id === vm.template_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
           <label>Contraseña root (vacío = generar)</label><input name="password" type="password" minlength="8" autocomplete="new-password">
           <label>Clave SSH pública (opcional)</label><textarea name="ssh_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
           <button class="btn danger" style="margin-top:14px" ${diskLocked ? "disabled" : ""}>Reinstalar</button></form>
@@ -478,7 +479,8 @@ async function viewVM(id) {
           <button class="btn primary" id="backup-new" ${diskLocked ? "disabled" : ""}>+ Crear backup ahora</button>
           <div id="backups" class="muted" style="margin-top:12px">Cargando…</div></div>
       </div>
-      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
+      ${ct ? `<div class="card muted">Es un <b>contenedor LXC</b>: comparte el núcleo del nodo, arranca en segundos y no tiene consola VNC,
+        ISOs ni modo rescate. Se accede por SSH; si pierdes el acceso, reinstálalo o restaura un backup.</div>` : `<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(320px,1fr))">
         <div class="card"><h2>ISO</h2>
           <p class="muted" style="margin-top:0">Monta una ISO para instalar tu propio sistema desde la consola VNC o usar sus herramientas.</p>
           <div class="kv" style="grid-template-columns:auto 1fr;margin-bottom:10px"><div>Montada</div><div>${vm.iso ? `<b>${esc(vm.iso.name)}</b>${vm.boot_iso ? " · arranca desde ella" : ""}` : "ninguna"}</div></div>
@@ -492,7 +494,7 @@ async function viewVM(id) {
             para reparar el sistema o recuperar datos. Tu disco no se modifica.</p>
           ${vm.rescue ? `<p><b>Activo.</b></p>` : `<button class="btn" id="rescue-enter" ${locked ? "disabled" : ""}>Entrar en modo rescate</button>`}
         </div>
-      </div>
+      </div>`}
       <div class="card"><h2>Tareas recientes</h2><div id="tasks" class="muted">Cargando…</div></div>`);
 
     document.querySelectorAll("[data-act]").forEach((b) => (b.onclick = async () => {
@@ -500,7 +502,7 @@ async function viewVM(id) {
       const go = async () => { b.disabled = true; vm = await api("POST", `/vms/${id}/action`, { action: act }); toast("Acción enviada: " + act); render(); };
       if (act === "stop") confirmBox("Forzar el apagado es como desenchufar el servidor.", go); else go().catch((e) => { toast(e.message, true); b.disabled = false; });
     }));
-    $("#console").onclick = () => window.open(`/console/${id}`, `vnc${id}`, "width=1060,height=820");
+    if ($("#console")) $("#console").onclick = () => window.open(`/console/${id}`, `vnc${id}`, "width=1060,height=820");
     $("#reinstall").onsubmit = (e) => {
       e.preventDefault();
       const data = formData(e.target);
@@ -537,7 +539,7 @@ async function viewVM(id) {
         const o = await api("GET", "/admin/options");
         const nodes = o.nodes.filter((n) => n.id !== vm.node_id);
         if (!nodes.length) return toast("No hay otros nodos habilitados", true);
-        const canLive = vm.status === "running" && !vm.iso;
+        const canLive = vm.status === "running" && !vm.iso && vm.virt !== "lxc";
         formModal(`Migrar ${vm.hostname}`, [
           { name: "node_id", label: "Nodo destino", int: true, full: true, options: nodes.map((n) => ({ value: n.id, label: n.name })) },
           ...(canLive ? [{ name: "live", label: "En caliente: sin apagarla (conserva sus IPs; sin snapshots)", type: "checkbox", value: true, full: true },
@@ -589,7 +591,7 @@ async function viewVM(id) {
         : `<option value="">No hay ISOs disponibles</option>`;
       if (!isos.length) $("#iso-mount").disabled = true;
     }).catch(() => {});
-    $("#iso-mount").onclick = () => {
+    if ($("#iso-mount")) $("#iso-mount").onclick = () => {
       const boot = $("#iso-boot").checked, isoId = Number($("#iso-sel").value);
       const go = async () => {
         try {
@@ -699,7 +701,8 @@ async function viewVM(id) {
     const el = $("#guest"); if (!el || vm.status !== "running") return;
     const g = await api("GET", `/vms/${id}/guest`).catch(() => ({ available: false }));
     if (!$("#guest")) return;
-    $("#guest").innerHTML = g.available ? `${badge("running", "", "activo")} <span class="muted">${esc(g.os || "")}</span>`
+    $("#guest").innerHTML = g.container ? `<span>${esc(g.os || "—")}</span>`
+      : g.available ? `${badge("running", "", "activo")} <span class="muted">${esc(g.os || "")}</span>`
       : `<span class="muted">no disponible</span> <span class="muted" style="font-size:12px">(sin él no se puede cambiar la contraseña ni la red sin reinstalar)</span>`;
     if (!g.available) { const b = $("#rootpw"); if (b) { b.disabled = true; b.title = "Requiere el agente de QEMU dentro de la VM"; } }
   }
@@ -735,6 +738,7 @@ async function viewVM(id) {
       { title: "Red", series: [{ key: "net_rx", label: "Entrada", color: "var(--series-in)" }, { key: "net_tx", label: "Salida", color: "var(--series-out)" }], fmt: fmtBits, bits: true,
         fmtAxis: (v) => fmtBits(v).replace(".0 ", " ") },
     ];
+    if (vm.virt === "lxc") charts.splice(2, 1);  // Incus no da la E/S de disco de cada contenedor
     const last = h.points[h.points.length - 1];
     if (perfTable) {  // la misma información sin depender del color ni del ratón
       const rows = charts.flatMap((c) => c.series.map((s) => [c.title + (c.series.length > 1 ? " · " + s.label : ""), h.summary[s.key], c.fmt]));
@@ -898,7 +902,8 @@ async function viewVM(id) {
     const ramPct = s.ram_used_mb != null && s.ram_total_mb ? (s.ram_used_mb / s.ram_total_mb) * 100 : null;
     cards[0].innerHTML = `${s.cpu_percent}%<div class="bar"><i style="width:${Math.min(100, s.cpu_percent)}%"></i></div>`;
     cards[1].innerHTML = ramPct == null ? "—" : `${fmtMB(s.ram_used_mb)}<div class="bar"><i style="width:${ramPct.toFixed(0)}%"></i></div>`;
-    cards[2].innerHTML = `<span style="font-size:17px">${fmtBytes(s.disk_read_bytes)} / ${fmtBytes(s.disk_write_bytes)}</span>`;
+    cards[2].innerHTML = vm.virt === "lxc" ? `<span class="muted" style="font-size:14px;font-weight:400">no disponible en contenedores</span>`
+      : `<span style="font-size:17px">${fmtBytes(s.disk_read_bytes)} / ${fmtBytes(s.disk_write_bytes)}</span>`;
     cards[3].innerHTML = `<span style="font-size:17px">${fmtBytes(s.net_rx_bytes)} / ${fmtBytes(s.net_tx_bytes)}</span>`;
   }
 
@@ -964,7 +969,7 @@ async function viewAdminVMs() {
       { name: "hostname", label: "Hostname", required: true, placeholder: "srv1.ejemplo.com" },
       { name: "user_id", label: "Cliente", int: true, options: o.users.map((u) => ({ value: u.id, label: u.email })) },
       { name: "plan_id", label: "Plan", int: true, options: o.plans.map((p) => ({ value: p.id, label: `${p.name} (${p.vcpus} vCPU, ${fmtMB(p.ram_mb)}, ${p.disk_gb} GB)` })) },
-      { name: "template_id", label: "Sistema operativo", int: true, options: o.templates.map((t) => ({ value: t.id, label: t.name })) },
+      { name: "template_id", label: "Sistema operativo", int: true, options: o.templates.map((t) => ({ value: t.id, label: t.name + (t.virt === "lxc" ? " (contenedor LXC)" : "") })) },
       { name: "node_id", label: "Nodo", int: true, options: [{ value: "", label: "Automático (más libre)" }, ...o.nodes.map((n) => ({ value: n.id, label: n.name }))] },
       { name: "password", label: "Contraseña root (vacío = generar)", type: "password" },
       { name: "ssh_key", label: "Clave SSH pública (opcional)", type: "textarea" },
@@ -1043,12 +1048,15 @@ const viewPlans = async () => { const storages = await api("GET", "/admin/storag
 
 const viewTemplates = () => viewCrud({
   path: "/admin/templates", title: "Plantillas de SO", endpoint: "/admin/templates",
-  columns: [["name", "Nombre"], ["filename", "Archivo en el nodo", (v) => `<span class="mono">${esc(v)}</span>`], ["enabled", "Activa", (v) => (v ? "Sí" : "No")]],
-  extra: { below: `<div class="card muted">Las imágenes cloud (.img / .qcow2) deben existir en <span class="mono">/var/lib/vmpanel/templates/</span> de cada nodo.
-    Descárgalas con <span class="mono">scripts/download-templates.sh</span>.</div>` },
+  columns: [["name", "Nombre"], ["virt", "Tipo", (v) => (v === "lxc" ? badge("stopped", "", "contenedor LXC") : "VM KVM")],
+    ["filename", "Imagen", (v) => `<span class="mono">${esc(v)}</span>`], ["enabled", "Activa", (v) => (v ? "Sí" : "No")]],
+  extra: { below: `<div class="card muted"><b>VM KVM:</b> la imagen cloud (.img / .qcow2) debe existir en <span class="mono">/var/lib/vmpanel/templates/</span>
+    de cada nodo (descárgalas con <span class="mono">scripts/download-templates.sh</span>).<br><b>Contenedor LXC:</b> una imagen de Incus con cloud-init,
+    p. ej. <span class="mono">images:ubuntu/24.04/cloud</span> o <span class="mono">images:debian/12/cloud</span>; el nodo la descarga la primera vez.</div>` },
   fields: () => (it) => [
     { name: "name", label: "Nombre visible", required: true, placeholder: "Ubuntu 24.04 LTS" },
-    { name: "filename", label: "Archivo", required: true, placeholder: "ubuntu-24.04.img" },
+    { name: "virt", label: "Tipo", options: [{ value: "kvm", label: "VM KVM" }, { value: "lxc", label: "Contenedor LXC (Incus)" }], value: "kvm" },
+    { name: "filename", label: "Imagen (archivo en el nodo o imagen de Incus)", required: true, placeholder: "ubuntu-24.04.img · images:ubuntu/24.04/cloud" },
     { name: "enabled", label: "Activa", type: "checkbox", value: true },
   ],
 });

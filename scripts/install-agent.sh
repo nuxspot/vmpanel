@@ -8,6 +8,8 @@
 #   STORAGE=lvm LVM_VG=vg0 LVM_THINPOOL=vmpool [LVM_THINPOOL_SIZE=90%FREE]   LVM thin (con snapshots)
 #   STORAGE=lvm LVM_VG=vg0                                                   LVM normal (sin snapshots)
 #   STORAGE=zfs ZFS_DATASET=tank/vmpanel                                     zvols de ZFS (con snapshots)
+# Contenedores LXC (además de VMs KVM): LXC=1 instala Incus. Su pool usa el mismo almacenamiento (LVM thin, ZFS)
+#   o un directorio si los discos son qcow2. LXC_ONLY=1: solo contenedores (nodos sin virtualización por hardware).
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta como root (sudo)"; exit 1; }
 
@@ -24,6 +26,9 @@ LVM_THINPOOL="${LVM_THINPOOL:-}"
 LVM_THINPOOL_SIZE="${LVM_THINPOOL_SIZE:-}"
 ZFS_DATASET="${ZFS_DATASET:-}"
 LVM_CONF="${LVM_CONF:-/etc/lvm/lvm.conf}"  # configurable solo para pruebas
+LXC="${LXC:-0}"
+LXC_ONLY="${LXC_ONLY:-0}"
+[ "$LXC_ONLY" = "1" ] && { LXC=1; SKIP_KVM_CHECK=1; }
 
 case "$STORAGE" in
   ""|file) ;;
@@ -127,6 +132,25 @@ if [ "$SKIP_KVM_CHECK" != "1" ]; then
   echo "    KVM disponible: $(grep -qw vmx /proc/cpuinfo && echo Intel VT-x || echo AMD-V)"
 fi
 
+# ---------- contenedores LXC (Incus) ----------
+if [ "$LXC" = "1" ]; then
+  echo "==> Contenedores LXC: instalando Incus"
+  apt-get install -y -q incus
+  systemctl enable --now incus.socket incus.service >/dev/null 2>&1 || true
+  if ! incus storage show vmpanel >/dev/null 2>&1; then
+    if [ "$STORAGE" = "zfs" ]; then
+      incus storage create vmpanel zfs source="$ZFS_DATASET/incus"
+    elif [ "$STORAGE" = "lvm" ] && [ -n "$LVM_THINPOOL" ]; then
+      incus storage create vmpanel lvm source="$LVM_VG" lvm.thinpool_name="$LVM_THINPOOL" lvm.vg.force_reuse=true
+    else
+      install -d -m 711 /var/lib/vmpanel/containers
+      incus storage create vmpanel dir source=/var/lib/vmpanel/containers
+      echo "    Aviso: pool en directorio: el tamaño de disco del plan no se aplica como límite (usa ZFS o LVM thin)."
+    fi
+  fi
+  echo "    Incus listo: pool «vmpanel»"
+fi
+
 echo "==> Copiando el agente a /opt/vmpanel/agent"
 install -d -m 755 /opt/vmpanel /var/lib/vmpanel /var/lib/vmpanel/disks /var/lib/vmpanel/templates /var/lib/vmpanel/backups /var/lib/vmpanel/isos
 install -d -m 700 /etc/vmpanel
@@ -154,6 +178,11 @@ set_env() {  # clave=valor en agent.env (sustituye o añade)
   if grep -q "^$1=" /etc/vmpanel/agent.env; then sed -i "s|^$1=.*|$1=$2|" /etc/vmpanel/agent.env
   else echo "$1=$2" >> /etc/vmpanel/agent.env; fi
 }
+if [ "$LXC" = "1" ]; then
+  set_env VMAGENT_LXC_POOL vmpanel
+  set_env VMAGENT_LXC 1
+  [ "$LXC_ONLY" = "1" ] && set_env VMAGENT_DRIVER lxc
+fi
 if [ -n "$STORAGE" ]; then
   set_env VMAGENT_STORAGE "$STORAGE"
   set_env VMAGENT_LVM_VG "$LVM_VG"

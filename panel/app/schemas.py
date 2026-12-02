@@ -67,8 +67,15 @@ class PlanIn(BaseModel):
 
 class TemplateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    filename: str = Field(pattern=r"^[A-Za-z0-9._-]+$")
+    filename: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9:/._-]{0,200}$")
     enabled: bool = True
+    virt: str = Field(default="kvm", pattern=r"^(kvm|lxc)$")
+
+    @model_validator(mode="after")
+    def _check_file(self):
+        if self.virt == "kvm" and ("/" in self.filename or ":" in self.filename):
+            raise ValueError("en una plantilla KVM el archivo es un nombre (p. ej. noble-server-cloudimg-amd64.img)")
+        return self
 
 
 class IPPoolIn(BaseModel):

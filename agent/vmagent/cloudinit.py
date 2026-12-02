@@ -19,7 +19,13 @@ def _yaml_str(s: str) -> str:
     return json.dumps(s)
 
 
-def build_user_data(spec: VMSpec) -> str:
+# el servicio se llama «ssh» en Debian/Ubuntu y «sshd» en Alma/Rocky: uno de los dos falla, y si runcmd falla
+# cloud-init da todo el arranque por erróneo
+SSH_RESTART = "  - [sh, -c, 'systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true']"
+
+
+def build_user_data(spec: VMSpec, guest_agent: bool = True) -> str:
+    """guest_agent=False en contenedores: no hay agente de QEMU (el nodo entra con «incus exec»)."""
     lines = ["#cloud-config", f"hostname: {_yaml_str(spec.hostname.split('.')[0])}",
              f"fqdn: {_yaml_str(spec.hostname)}", "manage_etc_hosts: true",
              "ssh_pwauth: true", "disable_root: false", "users:", "  - name: root"]
@@ -35,17 +41,21 @@ def build_user_data(spec: VMSpec) -> str:
         "    content: |",
         "      PermitRootLogin yes",
         "      PasswordAuthentication yes",
-        # agente de QEMU: permite al panel cambiar la contraseña o la red sin reinstalar
-        "packages: [qemu-guest-agent]",
-        "runcmd:",
-        "  - [systemctl, restart, ssh]",
-        "  - [systemctl, restart, sshd]",
-        # Alma/Rocky/RHEL traen el agente con guest-exec/guest-file bloqueados: desbloquear
-        "  - [sh, -c, 'if [ -f /etc/sysconfig/qemu-ga ]; then sed -i -E \"s/^(BLACKLIST_RPC|FILTER_RPC_ARGS)=.*/\\\\1=/\" /etc/sysconfig/qemu-ga; fi']",
-        "  - [systemctl, enable, --now, qemu-guest-agent]",
-        "  - [systemctl, restart, qemu-guest-agent]",
-        "growpart:", "  mode: auto", "  devices: ['/']",
     ]
+    if guest_agent:
+        lines += [
+            # agente de QEMU: permite al panel cambiar la contraseña o la red sin reinstalar
+            "packages: [qemu-guest-agent]",
+            "runcmd:",
+            SSH_RESTART,
+            # Alma/Rocky/RHEL traen el agente con guest-exec/guest-file bloqueados: desbloquear
+            "  - [sh, -c, 'if [ -f /etc/sysconfig/qemu-ga ]; then sed -i -E \"s/^(BLACKLIST_RPC|FILTER_RPC_ARGS)=.*/\\\\1=/\" /etc/sysconfig/qemu-ga; fi']",
+            "  - [systemctl, enable, --now, qemu-guest-agent]",
+            "  - [systemctl, restart, qemu-guest-agent]",
+            "growpart:", "  mode: auto", "  devices: ['/']",
+        ]
+    else:
+        lines += ["runcmd:", SSH_RESTART]
     return "\n".join(lines) + "\n"
 
 
@@ -60,7 +70,9 @@ def _route(ip: str, prefix: int, gateway: str) -> dict:
     return route
 
 
-def build_network_config(spec: VMSpec) -> str:
+def build_network_config(spec: VMSpec, match_mac: bool = True) -> str:
+    """match_mac=False en contenedores: su veth no tiene MAC «permanente» y netplan no la reconocería;
+    allí la interfaz se llama siempre eth0 (la nombra Incus)."""
     if not spec.ip and not spec.ip6:
         eth = {"dhcp4": True}
     else:
@@ -81,8 +93,9 @@ def build_network_config(spec: VMSpec) -> str:
             eth["accept-ra"] = False  # IPv6 fija: sin direcciones extra por SLAAC
         if routes:
             eth["routes"] = routes
-    eth["match"] = {"macaddress": spec.mac}
-    eth["set-name"] = "eth0"
+    if match_mac:
+        eth["match"] = {"macaddress": spec.mac}
+        eth["set-name"] = "eth0"
     return json.dumps({"version": 2, "ethernets": {"eth0": eth}}, indent=2) + "\n"
 
 

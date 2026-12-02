@@ -88,6 +88,7 @@ class CreateVM(BaseModel):
     prefix6: int = Field(default=64, ge=1, le=128)
     gateway6: Optional[str] = None
     extra_ips: list[str] = Field(default=[], max_length=256)  # «dirección/prefijo»
+    virt: str = Field(default="kvm", pattern=r"^(kvm|lxc)$")
 
     @field_validator("extra_ips")
     @classmethod
@@ -577,10 +578,13 @@ async def backup_create(uuid: str, backup_id: int, body: Optional[BackupIn] = No
     body = body or BackupIn()
 
     def create():
-        if body.mode == "incremental":
+        # los contenedores no tienen un disco que trocear: exportación completa de Incus
+        if body.mode == "incremental" and getattr(driver, "chunked_ok", lambda u: True)(uuid):
             return _incremental_backup(uuid, backup_id, body)
         res = driver.backup_create(uuid, backup_id)
         res.update(format="full", local=True, remote_key=None)
+        if not getattr(driver, "chunked_ok", lambda u: True)(uuid):
+            res["archive"] = "tar.gz"  # para el nombre del archivo que descarga el cliente
         if body.storage:
             key = remote.remote_key(body.storage, uuid, backup_id)
             try:

@@ -36,6 +36,7 @@ class VMSpec:
     gateway6: Optional[str] = None
     # IPs adicionales «dirección/prefijo» (IPv4 e IPv6), además de la principal de cada familia
     extra_ips: list[str] = field(default_factory=list)
+    virt: str = "kvm"  # kvm | lxc (contenedor)
 
     def extras(self, family: int) -> list[tuple[str, int]]:
         import ipaddress

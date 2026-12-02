@@ -268,7 +268,7 @@ def effective_speed(vm: VM) -> int:
 
 
 def build_spec(vm: VM, password: str | None, ssh_key: str | None) -> dict:
-    spec = {"uuid": vm.uuid, "hostname": vm.hostname, "vcpus": vm.vcpus, "ram_mb": vm.ram_mb,
+    spec = {"uuid": vm.uuid, "hostname": vm.hostname, "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "virt": vm.virt,
             "disk_gb": vm.disk_gb, "template": vm.template.filename, "mac": vm.mac,
             "bridge": vm.node.bridge, "net_speed_mbps": effective_speed(vm),
             "cpu_percent": vm.cpu_percent, "password": password, "ssh_key": ssh_key or None}

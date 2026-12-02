@@ -1,6 +1,6 @@
 # VMPanel
 
-Panel de control de servidores virtuales (VPS) para **Ubuntu + KVM/libvirt**, hecho desde cero.
+Panel de control de servidores virtuales (VPS) para **Ubuntu + KVM/libvirt** (VMs) **e Incus** (contenedores LXC), hecho desde cero.
 Tiene un área de administrador para gestionar nodos, planes, plantillas de SO, IPs, usuarios y VMs,
 y un área de cliente para encender, apagar, reinstalar, ver estadísticas y abrir la consola VNC
 en el navegador.
@@ -23,7 +23,7 @@ en el navegador.
 **Administrador**
 - Nodos múltiples con límites de vCPU, RAM y disco (overcommit) y estado en vivo.
 - Planes: vCPU, RAM, disco, velocidad de red (Mbit/s) y límite de CPU (%).
-- Plantillas de SO a partir de imágenes cloud: Ubuntu, Debian, AlmaLinux, Rocky.
+- Plantillas de SO a partir de imágenes cloud: Ubuntu, Debian, AlmaLinux, Rocky; VMs KVM o contenedores LXC (Incus).
 - Pools de IP por nodo o globales, con asignación automática.
 - Creación de VMs con elección automática del nodo más libre.
 - Usuarios con límite de VMs, suspensión y reactivación, borrado, registro de tareas.
@@ -128,6 +128,32 @@ del administrador. Sin `DOMAIN` se sirve por HTTP; úsalo solo para pruebas.
 4. **Pools de IP → Añadir**: el rango de IPs públicas, el gateway y la máscara.
 5. **Usuarios → Añadir**: crea la cuenta del cliente.
 6. **Servidores virtuales → Crear servidor**.
+
+## Contenedores LXC
+
+Además de VMs KVM, los nodos pueden alojar **contenedores LXC** (con [Incus](https://linuxcontainers.org/incus/), o LXD).
+Comparten el núcleo del nodo: arrancan en segundos y gastan menos memoria, a cambio de no poder llevar otro sistema
+operativo ni núcleo propio.
+
+```bash
+sudo PANEL_IP=1.2.3.4 LXC=1 ./scripts/install-agent.sh
+```
+
+- `LXC=1` instala Incus y crea su pool «vmpanel» sobre el mismo almacenamiento que las VMs (LVM thin o ZFS; si los
+  discos son qcow2, un directorio, donde el tamaño de disco del plan no actúa como límite). `LXC_ONLY=1` instala un
+  nodo solo de contenedores, para servidores sin virtualización por hardware. Si ya tienes LXD, el agente lo usa.
+- **Plantillas:** en **Plantillas de SO** elige el tipo «Contenedor LXC» y una imagen de Incus con cloud-init, p. ej.
+  `images:ubuntu/24.04/cloud` o `images:debian/12/cloud` (el nodo la descarga de images.linuxcontainers.org la
+  primera vez). Un servidor es del tipo de su plantilla y no cambia al reinstalarlo.
+- **Funciona igual que en las VMs:** crear y reinstalar (contraseña de root y clave SSH por cloud-init), encender y
+  apagar, cambiar la contraseña, cambiar de plan (todo en caliente, sin reinicio), IPs adicionales y cambios de IP
+  sin reinstalar, límites de CPU y velocidad de red, tráfico, snapshots, backups (locales y remotos, descargables
+  como `.tar.gz`), migración en frío entre nodos y gráficas (sin E/S de disco, que Incus no da por contenedor).
+- **Red:** en modo enrutado usan la NIC «routed» de Incus con el mismo gateway que las VMs (169.254.0.1) y las mismas
+  reglas de firewall; en modo bridge se conectan al bridge del nodo con filtro de MAC (y de IP si no tienen IPs
+  adicionales de esa familia).
+- **No tienen:** consola VNC, ISOs, modo rescate ni migración en caliente. Se accede por SSH.
+- Los backups de un contenedor son siempre exportaciones completas de Incus (los incrementales son para discos de VM).
 
 ## Almacenamiento: qcow2, LVM o ZFS
 
@@ -607,6 +633,7 @@ La documentación de la API está en `/api/docs`.
 | `VMAGENT_MOCK_SLOW` | `2` | Solo en modo simulado: segundos que tardan crear, backup y restaurar |
 | `VMAGENT_EXPORT_KEEP_HOURS` | `24` | Horas que se conserva en el nodo un backup preparado para descargar |
 | `VMAGENT_CHUNK_KB` | `4096` | Tamaño de bloque de los backups incrementales (no lo cambies con backups existentes: dejarían de compartir bloques) |
+| `VMAGENT_LXC` / `VMAGENT_LXC_POOL` | `auto` / `default` | Contenedores con Incus/LXD si está instalado (`0` = no) y su pool (el instalador crea «vmpanel») |
 | `VMAGENT_TOKEN` | — | Token compartido con el panel (obligatorio) |
 | `VMAGENT_DRIVER` | `libvirt` | `libvirt` o `mock` |
 | `VMAGENT_BRIDGE` | `br0` | Bridge por defecto |
@@ -643,4 +670,4 @@ Esto es un MVP funcional. Comparado con Virtualizor todavía falta:
 - [x] Módulo de WHMCS (crear, suspender, terminar, cambiar plan y contraseña, acceso directo, consumo).
 - [x] Registro de auditoría (encadenado, filtros, CSV, actividad por usuario).
 - [x] Gráficas históricas de CPU, memoria, disco y red (de 1 hora a 1 año).
-- [ ] Contenedores LXC además de KVM.
+- [x] Contenedores LXC (Incus) además de KVM.

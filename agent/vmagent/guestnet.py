@@ -80,8 +80,8 @@ def _eni(spec: VMSpec) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_script(spec: VMSpec, old_mac: str | None = None, apply: bool = True) -> str:
-    netplan = json.dumps({"network": json.loads(build_network_config(spec))}, indent=2)
+def build_script(spec: VMSpec, old_mac: str | None = None, apply: bool = True, match_mac: bool = True) -> str:
+    netplan = json.dumps({"network": json.loads(build_network_config(spec, match_mac))}, indent=2)
     b64 = lambda s: base64.b64encode(s.encode()).decode()  # noqa: E731
     mac_change = bool(old_mac and old_mac.lower() != spec.mac.lower())
     nm_args = " ".join(shlex.quote(x) for x in _nm_args(spec))
@@ -113,6 +113,8 @@ if command -v netplan >/dev/null 2>&1 && ls "$ROOT"/etc/netplan/*.yaml >/dev/nul
   echo "$NETPLAN_B64" | base64 -d > "$F"; chmod 600 "$F"
   swap_mac
   if [ "$APPLY" = 1 ]; then
+    # fuera las IPs viejas (netplan no quita las que no puso él); si falla, la vuelta atrás las repone
+    ip -4 addr flush dev eth0 scope global 2>/dev/null; ip -6 addr flush dev eth0 scope global 2>/dev/null
     if ! netplan apply; then
       log "netplan apply falló: restaurando la configuración anterior"
       [ -f "$F.vmpanel-bak" ] && mv "$F.vmpanel-bak" "$F" && netplan apply

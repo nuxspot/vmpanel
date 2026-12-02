@@ -97,7 +97,7 @@ def ip_out(ip: IPAddress, vm: VM) -> dict:
 def vm_out(vm: VM, admin=False):
     d = {"id": vm.id, "uuid": vm.uuid, "hostname": vm.hostname, "status": vm.status,
          "suspended": vm.suspended, "suspend_reason": vm.suspend_reason, "throttled": vm.throttled,
-         "billing_day": vm.billing_day,
+         "billing_day": vm.billing_day, "virt": vm.virt,
          "vcpus": vm.vcpus, "ram_mb": vm.ram_mb, "disk_gb": vm.disk_gb,
          "net_speed_mbps": vm.net_speed_mbps, "ips": [i.address for i in vm.ips],
          "ip_list": [ip_out(i, vm) for i in vm.ips],
@@ -164,7 +164,7 @@ NODE_F = ("id", "name", "api_url", "bridge", "migration_address", "tls_cert", "e
 PLAN_F = ("id", "name", "vcpus", "ram_mb", "disk_gb", "net_speed_mbps", "cpu_percent", "bandwidth_gb",
           "max_snapshots", "max_backups", "auto_backups_keep", "overage_action", "throttle_mbps", "backup_storage_id",
           "extra_ipv4")
-TPL_F = ("id", "name", "filename", "enabled")
+TPL_F = ("id", "name", "filename", "enabled", "virt")
 
 
 def get_or_404(db, model, id_):
@@ -402,6 +402,11 @@ def lock_reason(vm: VM) -> str | None:
     return None
 
 
+def ensure_kvm(vm: VM, what: str):
+    if vm.virt == "lxc":
+        raise HTTPException(409, f"{what} no está disponible en contenedores")
+
+
 def ensure_not_rescue(vm: VM):
     if vm.rescue:
         raise HTTPException(409, "la VM está en modo rescate: sal del modo rescate primero")
@@ -463,6 +468,9 @@ def vm_reinstall(vm_id: int, body: VMReinstall, user: User = Depends(current_use
     tpl = db.get(OSTemplate, body.template_id)
     if not tpl or not tpl.enabled:
         raise HTTPException(400, "plantilla no disponible")
+    if tpl.virt != vm.virt:
+        raise HTTPException(400, "esa plantilla es de " + ("contenedores" if tpl.virt == "lxc" else "VMs KVM")
+                            + ": un servidor no cambia de tipo al reinstalarlo")
     password = body.password or secrets.token_urlsafe(12)
     if vm.ipv4 and vm.ipv4.mac and vm.ipv4.mac != vm.mac:
         ensure_mac_not_live(db, vm.ipv4.mac, vm.id)
@@ -678,7 +686,7 @@ def download_backup(vm_id: int, backup_id: int, request: Request, user: User = D
         who, via = audit.actor(request)
         audit.record("vm.backup_descargar", user=who, via=via, ip=audit.client_ip(request),
                      target=f"{vm.hostname} · backup #{b.id}", vm_id=vm.id, success=True)
-    name = f"{vm.hostname}-backup-{b.id}-{(b.created_at or datetime.now()).strftime('%Y%m%d')}.qcow2"
+    name = f"{vm.hostname}-backup-{b.id}-{(b.created_at or datetime.now()).strftime('%Y%m%d')}{".tar.gz" if vm.virt == "lxc" else ".qcow2"}"
     out = {"Content-Disposition": f'attachment; filename="{re.sub(r"[^A-Za-z0-9._-]", "_", name)}"',
            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     for k in ("content-length", "content-range", "accept-ranges", "last-modified", "etag"):
@@ -832,6 +840,7 @@ def list_isos(vm_id: int | None = None, user: User = Depends(current_user), db: 
 @app.post("/api/vms/{vm_id}/iso")
 def vm_mount_iso(vm_id: int, body: MountIso, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
+    ensure_kvm(vm, "montar ISOs")
     ensure_operable(vm, user)
     ensure_not_rescue(vm)  # al salir del rescate se restaura la definición original de la VM
     iso = None
@@ -871,6 +880,7 @@ def rescue_template(db, vm: VM) -> OSTemplate:
 @app.post("/api/vms/{vm_id}/rescue")
 def vm_enter_rescue(vm_id: int, body: RescueIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     vm = own_vm(db, vm_id, user)
+    ensure_kvm(vm, "el modo rescate")
     ensure_operable(vm, user)
     ensure_not_rescue(vm)
     tpl = rescue_template(db, vm)
@@ -902,7 +912,7 @@ def vm_exit_rescue(vm_id: int, user: User = Depends(current_user), db: Session =
 
 @app.get("/api/templates")
 def public_templates(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return [row(t, "id", "name") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))]
+    return [row(t, "id", "name", "virt") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))]
 
 
 @app.websocket("/api/vms/{vm_id}/console")
@@ -1492,8 +1502,9 @@ def delete_user(user_id: int, me: User = Depends(admin_user), db: Session = Depe
 
 
 # ---- VMs (admin) ----
-def pick_node(db, plan: Plan) -> Node:
-    """Nodo habilitado, con capacidad y que responde, con más RAM libre según sus límites."""
+def pick_node(db, plan: Plan, virt: str = "kvm") -> Node:
+    """Nodo habilitado, con capacidad y que responde (y que tenga ese tipo de virtualización),
+    con más RAM libre según sus límites."""
     candidates = []
     for n in db.scalars(select(Node).where(Node.enabled)):
         u = node_usage(db, n.id)
@@ -1506,11 +1517,13 @@ def pick_node(db, plan: Plan) -> Node:
         candidates.append(((n.ram_limit_mb or 10**9) - u["ram_mb"], n))
     for _, n in sorted(candidates, key=lambda c: -c[0]):
         try:
-            agent_client.call(n, "GET", "/health", timeout=5)
-            return n
+            h = agent_client.call(n, "GET", "/health", timeout=5)
         except agent_client.AgentError:
             continue
-    raise HTTPException(409, "no hay nodos en línea con recursos libres")
+        if h.get(virt, virt == "kvm"):  # agentes antiguos no informan: solo KVM
+            return n
+    raise HTTPException(409, "no hay nodos en línea con recursos libres"
+                        + (" y contenedores LXC (Incus)" if virt == "lxc" else ""))
 
 
 def stale_addresses(db) -> dict[str, str]:
@@ -1560,7 +1573,16 @@ def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_u
             return {"vm": vm_out(dup, True), "task_id": None, "password": None, "existing": True}
     if len(owner.vms) >= owner.max_vms:
         raise HTTPException(409, f"el usuario alcanzó su límite de {owner.max_vms} VMs")
-    node = get_or_404(db, Node, body.node_id) if body.node_id else pick_node(db, plan)
+    if not tpl.enabled:
+        raise HTTPException(400, "plantilla no disponible")
+    node = get_or_404(db, Node, body.node_id) if body.node_id else pick_node(db, plan, tpl.virt)
+    if body.node_id and tpl.virt == "lxc":
+        try:
+            ok = agent_client.call(node, "GET", "/health", timeout=10).get("lxc")
+        except agent_client.AgentError as e:
+            raise HTTPException(502, str(e))
+        if not ok:
+            raise HTTPException(409, f"el nodo {node.name} no tiene contenedores LXC (instala Incus: install-agent.sh con LXC=1)")
     ip = allocate_ip(db, node) if body.assign_ip else None
     # la MAC virtual del proveedor si la IP la tiene; si no, una aleatoria del rango de QEMU
     mac = ip.mac if ip and ip.mac else "52:54:00:%02x:%02x:%02x" % tuple(secrets.token_bytes(3))
@@ -1568,6 +1590,7 @@ def admin_create_vm(body: VMCreate, request: Request, me: User = Depends(admin_u
         ensure_mac_not_live(db, ip.mac)
     billing_day = body.billing_day or (traffic.today().day if notify.get_settings(db)["billing_cycle"] == "creation" else 1)
     vm = VM(uuid=str(uuidlib.uuid4()), hostname=body.hostname, user_id=owner.id, node_id=node.id, billing_day=billing_day,
+            virt=tpl.virt,
             plan_id=plan.id, template_id=tpl.id, mac=mac, vcpus=plan.vcpus, ram_mb=plan.ram_mb, external_id=body.external_id,
             disk_gb=plan.disk_gb, net_speed_mbps=plan.net_speed_mbps, cpu_percent=plan.cpu_percent,
             status="creating")
@@ -1677,6 +1700,7 @@ def admin_migrate(vm_id: int, body: VMMigrate, me: User = Depends(admin_user), d
 
 def _start_live_migration(db, vm: VM, tgt: Node, me: User, body: VMMigrate, health: dict):
     """En caliente la VM sigue funcionando y conserva sus IPs: tienen que valer también en el destino."""
+    ensure_kvm(vm, "la migración en caliente")
     if vm.status != "running":
         raise HTTPException(409, "la VM tiene que estar encendida (apagada: usa la migración normal)")
     if not all(h.get("live_capable") for h in health.values()):
@@ -2171,7 +2195,7 @@ def admin_options(db: Session = Depends(get_db)):
     """Listas para los formularios de creación."""
     return {"users": [row(u, "id", "email") for u in db.scalars(select(User))],
             "plans": [row(p, *PLAN_F) for p in db.scalars(select(Plan))],
-            "templates": [row(t, "id", "name") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))],
+            "templates": [row(t, "id", "name", "virt") for t in db.scalars(select(OSTemplate).where(OSTemplate.enabled))],
             "nodes": [row(n, "id", "name") for n in db.scalars(select(Node).where(Node.enabled))],
             # para explicar por qué no se puede crear: existen pero están desactivados
             "disabled": {"nodes": db.scalar(select(func.count()).select_from(Node).where(~Node.enabled)),

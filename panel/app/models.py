@@ -73,8 +73,9 @@ class OSTemplate(Base):
     __tablename__ = "os_templates"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100))           # "Ubuntu 24.04"
-    filename: Mapped[str] = mapped_column(String(255))       # noble-server-cloudimg-amd64.img
+    filename: Mapped[str] = mapped_column(String(255))       # noble-server-cloudimg-amd64.img | images:ubuntu/24.04/cloud
     enabled: Mapped[bool] = mapped_column(default=True)
+    virt: Mapped[str] = mapped_column(String(10), default="kvm")  # kvm (imagen qcow2) | lxc (imagen de Incus)
 
 
 class IPPool(Base):
@@ -130,7 +131,8 @@ class VM(Base):
     throttled: Mapped[bool] = mapped_column(default=False)  # velocidad reducida por exceso de tráfico
     traffic_override_month: Mapped[str] = mapped_column(String(7), default="")  # antiguo: "2026-11" sin límite ese mes
     traffic_override_period: Mapped[str] = mapped_column(String(10), default="")  # ciclo sin límite (traffic.period_key)
-    billing_day: Mapped[int] = mapped_column(default=1)  # día del mes en que empieza su ciclo (tráfico)
+    billing_day: Mapped[int] = mapped_column(default=1)
+    virt: Mapped[str] = mapped_column(String(10), default="kvm")  # kvm | lxc (contenedor)  # día del mes en que empieza su ciclo (tráfico)
     # últimos totales vistos en el agente (bytes); el panel acumula la diferencia
     traffic_in_seen: Mapped[int] = mapped_column(BigInteger, default=0)
     traffic_out_seen: Mapped[int] = mapped_column(BigInteger, default=0)
