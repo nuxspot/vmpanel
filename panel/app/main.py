@@ -686,7 +686,8 @@ def download_backup(vm_id: int, backup_id: int, request: Request, user: User = D
         who, via = audit.actor(request)
         audit.record("vm.backup_descargar", user=who, via=via, ip=audit.client_ip(request),
                      target=f"{vm.hostname} · backup #{b.id}", vm_id=vm.id, success=True)
-    name = f"{vm.hostname}-backup-{b.id}-{(b.created_at or datetime.now()).strftime('%Y%m%d')}{".tar.gz" if vm.virt == "lxc" else ".qcow2"}"
+    ext = ".tar.gz" if vm.virt == "lxc" else ".qcow2"  # (comillas distintas: f-strings de Python 3.10)
+    name = f"{vm.hostname}-backup-{b.id}-{(b.created_at or datetime.now()).strftime('%Y%m%d')}{ext}"
     out = {"Content-Disposition": f'attachment; filename="{re.sub(r"[^A-Za-z0-9._-]", "_", name)}"',
            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     for k in ("content-length", "content-range", "accept-ranges", "last-modified", "etag"):

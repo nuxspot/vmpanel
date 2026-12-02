@@ -614,6 +614,22 @@ cd panel && python cli.py create-admin admin@test.com
 Abre http://127.0.0.1:8000 y añade el nodo con la URL `http://127.0.0.1:8443` y el token `devtoken-1234567890abcdef`.
 La documentación de la API está en `/api/docs`.
 
+## Pruebas automáticas
+
+```bash
+pip install -r panel/requirements.txt -r agent/requirements.txt -r tests/requirements.txt
+```
+
+```bash
+python -m pytest -q
+```
+
+Unas 50 pruebas en medio minuto, sin KVM ni servidores: el panel habla con el agente simulado dentro del mismo
+proceso. Cubren la red que se genera para las VMs y los contenedores, los backups por bloques (con corrupción
+incluida), el almacenamiento, los certificados de la migración en caliente, los ciclos de tráfico, las gráficas, el
+rDNS, el 2FA y los flujos completos por la API (crear, snapshots, backups y descargas, cambio de plan, IPs
+adicionales, ajustes, borrar). GitHub las ejecuta en cada cambio con Python 3.10 (Ubuntu 22.04) y 3.12 (Ubuntu 24.04).
+
 ## Variables de entorno
 
 | Variable | Por defecto | Descripción |

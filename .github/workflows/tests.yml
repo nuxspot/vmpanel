@@ -1,0 +1,28 @@
+name: Pruebas
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pruebas:
+    # 3.10 = Ubuntu 22.04, 3.12 = Ubuntu 24.04 (las dos versiones que soportan los instaladores)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Herramientas del sistema (qemu-img para los backups por bloques)
+        run: sudo apt-get update -q && sudo apt-get install -y -q qemu-utils
+      - name: Dependencias
+        run: pip install -r panel/requirements.txt -r agent/requirements.txt -r tests/requirements.txt
+      - name: Sintaxis compatible con todas las versiones soportadas
+        run: python -m compileall -q panel/app agent/vmagent
+      - name: Pruebas
+        run: python -m pytest -q
